@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""board -- a to-do board shared by a human and the coding agent orchestrating a project.
+
+The agent writes items (things the human must do, review or decide). The human works them in a
+tmux pane (`board tui`): done, skip, yes, no, or a comment. Each action lands in an append-only
+event log that the agent streams with `board watch` and acts on, then clears or answers the item.
+
+  board add [-s do|review|decide|wait] [-w WINDOW] [-l LINK] TEXT
+                                                          new item, prints its id; -w tags the tmux window it concerns
+  board edit ID TEXT | board link ID URL | board tag ID WINDOW   change an item
+  board reply ID TEXT                                     agent note under the item; reopens it
+  board rm ID...                                          item resolved: remove it
+  board ls [--json]                                       items, grouped by section
+  board watch [--all]                                     stream the human's actions as lines (blocks)
+  board wait [--quiet S]                                  block until the human finished a batch, print it, exit
+  board tui [--sessions TMUX_SESSION]                     the interactive pane
+  board pane [--sessions TMUX_SESSION] [--width N]        split the current tmux window and open the tui
+  board path                                              where this project's board lives
+
+Storage: $BOARD_DIR, else ~/.local/state/board/<slug of the git toplevel or cwd>/. Nothing is
+written inside the project. `watch` keeps a cursor, so actions taken while no watcher ran are
+delivered on the next `watch`.
+"""
+import argparse, contextlib, curses, fcntl, json, os, re, subprocess, sys, textwrap, time
+
+SECTIONS = [("do", "Do"), ("review", "Review"), ("decide", "Decide"), ("wait", "Waiting on others")]
+ACTIONS = {"d": "done", "s": "skip", "y": "yes", "n": "no"}
+
+
+def project_root():
+    r = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else os.getcwd()
+
+
+def board_dir():
+    if os.environ.get("BOARD_DIR"):
+        d = os.environ["BOARD_DIR"]
+    else:
+        root = project_root()
+        slug = re.sub(r"[^A-Za-z0-9]+", "-", root).strip("-")
+        d = os.path.join(os.path.expanduser("~/.local/state/board"), slug)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+D = None
+def p(name):
+    return os.path.join(D, name)
+
+
+@contextlib.contextmanager
+def locked():
+    with open(p("lock"), "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def load():
+    try:
+        with open(p("items.json")) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"next": 1, "items": []}
+
+
+def save(data):
+    tmp = p("items.json.tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, p("items.json"))
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def find(data, iid):
+    for it in data["items"]:
+        if it["id"] == iid:
+            return it
+    sys.exit(f"board: no item {iid}")
+
+
+def human_action(iid, action, note=""):
+    with locked():
+        data = load()
+        it = next((i for i in data["items"] if i["id"] == iid), None)
+        if not it:
+            return
+        it["status"], it["human_note"], it["updated"] = action, note, now()
+        save(data)
+        ev = {"ts": now(), "id": iid, "action": action, "note": note, "section": it["section"], "window": it.get("window", ""), "text": it["text"]}
+        with open(p("events.jsonl"), "a") as f:
+            f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+
+
+# ---------- agent commands ----------
+
+def cmd_add(a):
+    with locked():
+        data = load()
+        iid = data["next"]
+        data["next"] += 1
+        data["items"].append({"id": iid, "section": a.section, "text": " ".join(a.text), "link": a.link or "", "window": a.window or "",
+                              "status": "open", "human_note": "", "agent_note": "", "created": now(), "updated": now()})
+        save(data)
+    print(iid)
+
+
+def mutate(iid, **kw):
+    with locked():
+        data = load()
+        it = find(data, iid)
+        it.update(kw, updated=now())
+        save(data)
+
+
+def cmd_rm(a):
+    with locked():
+        data = load()
+        gone = set(a.ids)
+        missing = gone - {i["id"] for i in data["items"]}
+        data["items"] = [i for i in data["items"] if i["id"] not in gone]
+        save(data)
+    if missing:
+        print(f"board: not found: {sorted(missing)}", file=sys.stderr)
+
+
+def cmd_ls(a):
+    data = load()
+    if a.json:
+        print(json.dumps(data["items"], ensure_ascii=False, indent=1))
+        return
+    for key, title in SECTIONS:
+        rows = [i for i in data["items"] if i["section"] == key]
+        if not rows:
+            continue
+        print(f"## {title}")
+        for i in rows:
+            mark = "" if i["status"] == "open" else f" [{i['status']}{': ' + i['human_note'] if i['human_note'] else ''}]"
+            tag = f"[{i['window']}] " if i.get("window") else ""
+            print(f"{i['id']}. {tag}{i['text']}{mark}" + (f"\n   {i['link']}" if i["link"] else "")
+                  + (f"\n   agent: {i['agent_note']}" if i["agent_note"] else ""))
+
+
+def emit(f):
+    for line in f:
+        ev = json.loads(line)
+        note = f' note="{ev["note"]}"' if ev["note"] else ""
+        win = f' [{ev["window"]}]' if ev.get("window") else ""
+        print(f'board #{ev["id"]} {ev["action"]}{note}{win} ({ev["section"]}: {ev["text"][:90]})', flush=True)
+
+
+def cmd_wait(a):
+    """Return once there are unseen actions, the human is not typing a note, and nothing new
+    arrived for --quiet seconds; prints the whole batch."""
+    log, cur = p("events.jsonl"), p("watch.cursor")
+    while True:
+        pos = int(open(cur).read() or 0) if os.path.exists(cur) else 0
+        busy = os.path.exists(p("composing")) and time.time() - os.path.getmtime(p("composing")) < 600
+        if os.path.exists(log) and os.path.getsize(log) > pos and not busy and time.time() - os.path.getmtime(log) >= a.quiet:
+            with open(log) as f:
+                f.seek(pos)
+                emit(f)
+                pos = f.tell()
+            with open(cur, "w") as c:
+                c.write(str(pos))
+            return
+        time.sleep(2)
+
+
+def cmd_watch(a):
+    log, cur = p("events.jsonl"), p("watch.cursor")
+    pos = 0 if a.all else int(open(cur).read() or 0) if os.path.exists(cur) else 0
+    while True:
+        if os.path.exists(log) and os.path.getsize(log) > pos:
+            with open(log) as f:
+                f.seek(pos)
+                emit(f)
+                pos = f.tell()
+            with open(cur, "w") as c:
+                c.write(str(pos))
+        time.sleep(1)
+
+
+# ---------- the pane ----------
+
+def tm_sessions(name):
+    """(summary strings, window names) for the agent windows of a tmux session."""
+    r = subprocess.run(["tm", "ls", name], capture_output=True, text=True)
+    out, names = [], []
+    for line in r.stdout.splitlines()[1:]:
+        f = line.split()
+        if len(f) >= 4 and f[1] != "orchestrator" and f[1] not in names:
+            out.append(f"{f[1]} {f[2]} {f[3]}")
+            names.append(f[1])
+    return out, names
+
+
+PASTE_START, PASTE_END = "[200~", "[201~"
+
+
+def read_escape(win):
+    """After an ESC: the rest of a bracketed-paste marker, or "" for a lone ESC."""
+    win.nodelay(True)
+    seq = ""
+    try:
+        while len(seq) < 5:
+            seq += win.get_wch()
+    except curses.error:
+        pass
+    win.nodelay(False)
+    return seq
+
+
+def read_paste(win):
+    """Everything up to the paste-end marker, newlines folded to spaces."""
+    win.timeout(-1)
+    buf = ""
+    while not buf.endswith("\x1b" + PASTE_END):
+        ch = win.get_wch()
+        buf += ch if isinstance(ch, str) else ""
+    return " ".join(buf[: -len(PASTE_END) - 1].split())
+
+
+@contextlib.contextmanager
+def composing():
+    """`board wait` holds the agent back while this file is fresh."""
+    try:
+        yield lambda: open(p("composing"), "w").close()
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(p("composing"))
+
+
+def read_line(win, prompt, initial="", idle_send=None):
+    """One-line note. Enter sends, ESC cancels (None). With idle_send, an untouched empty prompt
+    sends itself after that many seconds, so a forgotten prompt does not swallow the action."""
+    h, w = win.getmaxyx()
+    curses.curs_set(1)
+    win.timeout(1000)
+    buf, last = initial, time.time()
+    with composing() as touch:
+        while True:
+            touch()
+            left = idle_send - int(time.time() - last) if idle_send and not buf else None
+            if left is not None and left <= 0:
+                break
+            hint = f"[sends in {left}s] " if left is not None else ""
+            win.move(h - 1, 0)
+            win.clrtoeol()
+            with contextlib.suppress(curses.error):
+                win.addstr(h - 1, 0, (hint + prompt + buf)[-(w - 1):], curses.A_BOLD)
+            win.refresh()
+            try:
+                ch = win.get_wch()
+            except curses.error:
+                continue
+            last = time.time()
+            if ch in ("\n", "\r", curses.KEY_ENTER):
+                break
+            if ch == "\x1b":
+                seq = read_escape(win)
+                if seq == PASTE_START:
+                    buf += read_paste(win)
+                    win.timeout(1000)
+                    continue
+                buf = None
+                break
+            if ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                buf = buf[:-1]
+            elif isinstance(ch, str) and ch.isprintable():
+                buf += ch
+    curses.curs_set(0)
+    win.timeout(1000)
+    return buf
+
+
+def editor_note(stdscr, item):
+    """Long note in $EDITOR; lines starting with # are dropped."""
+    import tempfile
+    with composing() as touch, tempfile.NamedTemporaryFile("w+", suffix=".md", delete=False) as f:
+        touch()
+        f.write(f"# Note for #{item['id']}: {item['text']}\n# Lines starting with # are ignored. Save and quit to send; leave empty to cancel.\n\n")
+        path = f.name
+    curses.endwin()
+    with composing() as touch:
+        touch()
+        subprocess.run([os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi", path])
+    text = "\n".join(l for l in open(path).read().splitlines() if not l.startswith("#")).strip()
+    os.remove(path)
+    stdscr.refresh()
+    return text
+
+
+def copy(text):
+    """Clipboard via the platform tool; inside tmux the buffer is set too, so prefix-] pastes it."""
+    if os.environ.get("TMUX"):
+        subprocess.run(["tmux", "set-buffer", "--", text], capture_output=True)
+    for tool in (["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-ib"]):
+        try:
+            subprocess.run(tool, input=text, text=True, check=True, capture_output=True)
+            return True
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            continue
+    return bool(os.environ.get("TMUX"))
+
+
+def tui(stdscr, a):
+    sys.stdout.write("\x1b[?2004h")  # bracketed paste: pasted text never reaches the action keys
+    sys.stdout.flush()
+    curses.curs_set(0)
+    curses.use_default_colors()
+    for n, c in enumerate([curses.COLOR_YELLOW, curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_MAGENTA], 1):
+        curses.init_pair(n, c, -1)
+    stdscr.timeout(1000)
+    sel, sessions, windows, sess_at, flash, filt = 0, [], [], 0, "", "all"
+    while True:
+        h, w = stdscr.getmaxyx()
+        data = load()
+        tags = [t for t in dict.fromkeys([i.get("window", "") for i in data["items"]] + windows) if t]
+        filters = ["all"] + tags
+        if filt not in filters:
+            filt = "all"
+        shown = [i for i in data["items"] if filt == "all" or i.get("window") == filt]
+        items = [i for key, _ in SECTIONS for i in shown if i["section"] == key]
+        sel = max(0, min(sel, len(items) - 1))
+        if a.sessions and time.time() - sess_at > 10:
+            (sessions, windows), sess_at = tm_sessions(a.sessions), time.time()
+        lines = []  # (text, attr, item_index or None)
+        lines.append(("Board", curses.A_BOLD, None))
+        for part in textwrap.wrap("j/k move  enter open  u copy link  d done  s skip  y yes  n no  c comment  e long note  f/F filter  (paste = comment)", max(10, w - 1)):
+            lines.append((part, curses.A_DIM, None))
+        if sessions:
+            for part in textwrap.wrap(", ".join(sessions), max(10, w - 1)):
+                lines.append((part, curses.color_pair(2) | curses.A_DIM, None))
+        counts = {t: sum(1 for i in data["items"] if i.get("window") == t and i["status"] == "open") for t in tags}
+        bar = "  ".join((f"[{t}]" if t == filt else t) + (f" {counts[t]}" if counts.get(t) else "") for t in filters)
+        for part in textwrap.wrap(bar, max(10, w - 1)):
+            lines.append((part, curses.color_pair(1), None))
+        idx = 0
+        for key, title in SECTIONS:
+            rows = [i for i in shown if i["section"] == key]
+            if not rows:
+                continue
+            lines.append(("", 0, None))
+            lines.append((title, curses.color_pair(1) | curses.A_BOLD, None))
+            for i in rows:
+                done = i["status"] != "open"
+                attr = curses.A_DIM if done else 0
+                head = f"{i['id']:>2}. "
+                body = (f"[{i['window']}] " if i.get("window") and filt == "all" else "") + i["text"] + (f"  [{i['status']}{': ' + i['human_note'] if i['human_note'] else ''}]" if done else "")
+                wrapped = textwrap.wrap(body, max(10, w - len(head) - 1)) or [""]
+                for k, part in enumerate(wrapped):
+                    lines.append(((head if k == 0 else " " * len(head)) + part, attr, idx))
+                if i["link"]:
+                    lines.append((" " * len(head) + i["link"][: w - len(head) - 1], curses.color_pair(2) | attr, idx))
+                if i["agent_note"]:
+                    for part in textwrap.wrap("agent: " + i["agent_note"], max(10, w - len(head) - 1)):
+                        lines.append((" " * len(head) + part, curses.color_pair(3), idx))
+                idx += 1
+        if not items:
+            lines.append(("", 0, None))
+            lines.append(("Nothing for you right now" + ("" if filt == "all" else f" in {filt}") + ".", curses.A_DIM, None))
+        sel_rows = [n for n, l in enumerate(lines) if l[2] == sel]
+        top = 0
+        if sel_rows and sel_rows[-1] >= h - 2:
+            top = sel_rows[-1] - (h - 3)
+        stdscr.erase()
+        for row, (text, attr, owner) in enumerate(lines[top: top + h - 1]):
+            if owner is not None and owner == sel and items:
+                attr |= curses.A_REVERSE
+            with contextlib.suppress(curses.error):
+                stdscr.addstr(row, 0, text[: w - 1], attr)
+        if flash:
+            with contextlib.suppress(curses.error):
+                stdscr.addstr(h - 1, 0, flash[: w - 1], curses.color_pair(4))
+        stdscr.refresh()
+        try:
+            ch = stdscr.get_wch()
+        except curses.error:
+            continue
+        flash = ""
+        cur = items[sel] if items else None
+        if ch in ("j", curses.KEY_DOWN):
+            sel += 1
+        elif ch in ("k", curses.KEY_UP):
+            sel -= 1
+        elif ch in ("f", "F", "\t", curses.KEY_BTAB):
+            step = -1 if ch in ("F", curses.KEY_BTAB) else 1
+            filt, sel = filters[(filters.index(filt) + step) % len(filters)], 0
+        elif cur and ch in ACTIONS:
+            note = read_line(stdscr, f"#{cur['id']} {ACTIONS[ch]}, note (enter to skip, esc cancels): ", idle_send=45)
+            if note is not None:
+                human_action(cur["id"], ACTIONS[ch], note)
+                flash = f"#{cur['id']} {ACTIONS[ch]} sent"
+        elif ch == "\x1b" and read_escape(stdscr) == PASTE_START:
+            pasted = read_paste(stdscr)
+            stdscr.timeout(1000)
+            if cur:
+                note = read_line(stdscr, f"#{cur['id']} comment: ", initial=pasted)
+                if note:
+                    human_action(cur["id"], "comment", note)
+                    flash = f"#{cur['id']} comment sent"
+        elif cur and ch == "e":
+            note = editor_note(stdscr, cur)
+            if note:
+                human_action(cur["id"], "comment", note)
+                flash = f"#{cur['id']} long note sent"
+        elif cur and ch == "c":
+            note = read_line(stdscr, f"#{cur['id']} comment: ")
+            if note:
+                human_action(cur["id"], "comment", note)
+                flash = f"#{cur['id']} comment sent"
+        elif cur and ch in ("o", "\n", "\r", curses.KEY_ENTER):
+            if cur["link"]:
+                subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", cur["link"]],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                flash = f"#{cur['id']} opened"
+            else:
+                flash = f"#{cur['id']} has no link"
+        elif cur and ch == "u":
+            flash = f"#{cur['id']} link copied" if cur["link"] and copy(cur["link"]) else f"#{cur['id']} nothing copied"
+
+
+def cmd_tui(a):
+    os.environ.setdefault("ESCDELAY", "25")
+    while True:  # a crash must not close the pane: log it, show it briefly, start again
+        try:
+            curses.wrapper(tui, a)
+            return
+        except KeyboardInterrupt:
+            return
+        except Exception:
+            import traceback
+            with open(p("tui-errors.log"), "a") as f:
+                f.write(f"{now()}\n{traceback.format_exc()}\n")
+            print(f"board tui crashed, restarting (log: {p('tui-errors.log')})", file=sys.stderr)
+            time.sleep(2)
+
+
+def cmd_pane(a):
+    if not os.environ.get("TMUX"):
+        sys.exit("board pane: not inside tmux")
+    cmd = [os.path.realpath(__file__), "tui"] + (["--sessions", a.sessions] if a.sessions else [])
+    shell = f"BOARD_DIR='{D}' " + " ".join(cmd)
+    subprocess.run(["tmux", "split-window", "-h", "-d", "-l", str(a.width), shell], check=True)
+
+
+def main():
+    global D
+    D = board_dir()
+    ap = argparse.ArgumentParser(prog="board", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("add"); s.add_argument("-s", "--section", default="do", choices=[k for k, _ in SECTIONS])
+    s.add_argument("-l", "--link"); s.add_argument("-w", "--window"); s.add_argument("text", nargs="+")
+    s.set_defaults(f=cmd_add)
+    s = sub.add_parser("tag"); s.add_argument("id", type=int); s.add_argument("window")
+    s.set_defaults(f=lambda a: mutate(a.id, window=a.window))
+    s = sub.add_parser("edit"); s.add_argument("id", type=int); s.add_argument("text", nargs="+")
+    s.set_defaults(f=lambda a: mutate(a.id, text=" ".join(a.text)))
+    s = sub.add_parser("link"); s.add_argument("id", type=int); s.add_argument("url")
+    s.set_defaults(f=lambda a: mutate(a.id, link=a.url))
+    s = sub.add_parser("reply"); s.add_argument("id", type=int); s.add_argument("text", nargs="+")
+    s.set_defaults(f=lambda a: mutate(a.id, agent_note=" ".join(a.text), status="open", human_note=""))
+    s = sub.add_parser("rm"); s.add_argument("ids", type=int, nargs="+"); s.set_defaults(f=cmd_rm)
+    s = sub.add_parser("ls"); s.add_argument("--json", action="store_true"); s.set_defaults(f=cmd_ls)
+    s = sub.add_parser("watch"); s.add_argument("--all", action="store_true"); s.set_defaults(f=cmd_watch)
+    s = sub.add_parser("wait"); s.add_argument("--quiet", type=int, default=60); s.set_defaults(f=cmd_wait)
+    s = sub.add_parser("tui"); s.add_argument("--sessions"); s.set_defaults(f=cmd_tui)
+    s = sub.add_parser("pane"); s.add_argument("--sessions"); s.add_argument("--width", type=int, default=56)
+    s.set_defaults(f=cmd_pane)
+    s = sub.add_parser("path"); s.set_defaults(f=lambda a: print(D))
+    a = ap.parse_args()
+    a.f(a)
+
+
+if __name__ == "__main__":
+    main()

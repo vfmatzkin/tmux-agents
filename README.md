@@ -170,3 +170,31 @@ still reach from a live pane.
 ## License
 
 MIT
+
+## board: a to-do pane shared with the orchestrating agent
+
+When one agent orchestrates several others, the things that need *you* (a key to create, a
+preview to review, a yes/no) scroll away in its chat. `board` keeps them in a pane you can act on.
+
+```
+board pane --sessions myproj      # split the current window, open the board on the right
+```
+
+In the pane: `j`/`k` move, enter (or `o`) opens the link, `u` copies it, `d` done, `s` skip, `y` yes, `n` no, `c` comment,
+`f`/`F` (or tab) cycle the filter: all, then each tmux window named in item tags (`-w`) or in the session.
+Each action is appended to an event log. The agent streams it and acts without being told:
+
+```
+board add -s decide -w web -l https://... "Ship the preview? y/n"   # agent: new item, prints its id
+board wait                                                   # agent: blocks until the human finished a batch, prints it
+board reply 3 "DMARC added, novedades resumed"               # agent: answer, reopens the item
+board rm 3                                                   # agent: resolved, gone from the pane
+```
+
+Sections: `do`, `review`, `decide`, `wait`. Storage lives outside the repo, in
+`~/.local/state/board/<project>/` (override with `BOARD_DIR`), keyed by the git toplevel, so every
+project has its own board and nothing needs ignoring. `watch` keeps a cursor, so actions taken
+while no agent was listening arrive on the next `watch`. In Claude Code, run `board wait` as a
+background command: it returns only when the human is not typing and nothing new arrived for 60 s,
+so the agent never acts on half a batch. Pasting into the pane opens a comment with the pasted
+text, `e` writes a long note in $EDITOR, and an action prompt left empty sends itself after 45 s.
