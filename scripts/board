@@ -315,9 +315,14 @@ def tui(stdscr, a):
         curses.init_pair(n, c, -1)
     stdscr.timeout(1000)
     sel, sessions, windows, sess_at, flash, filt = 0, [], [], 0, "", "all"
+    known = None  # ids on screen last pass, to tell the human when the agent removes one
     while True:
         h, w = stdscr.getmaxyx()
         data = load()
+        ids = {i["id"] for i in data["items"]}
+        if known is not None and known - ids:
+            flash = ", ".join(f"#{n}" for n in sorted(known - ids)) + " resolved by the agent"
+        known = ids
         tags = [t for t in dict.fromkeys([i.get("window", "") for i in data["items"]] + windows) if t]
         filters = ["all"] + tags
         if filt not in filters:
@@ -380,7 +385,7 @@ def tui(stdscr, a):
             ch = stdscr.get_wch()
         except curses.error:
             continue
-        flash = ""
+        flash = "" if ch not in ("j", "k", curses.KEY_DOWN, curses.KEY_UP) else flash
         cur = items[sel] if items else None
         if ch in ("j", curses.KEY_DOWN):
             sel += 1
