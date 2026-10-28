@@ -195,6 +195,6 @@ Sections: `do`, `review`, `decide`, `wait`. Storage lives outside the repo, in
 `~/.local/state/board/<project>/` (override with `BOARD_DIR`), keyed by the git toplevel, so every
 project has its own board and nothing needs ignoring. `watch` keeps a cursor, so actions taken
 while no agent was listening arrive on the next `watch`. In Claude Code, run `board wait` as a
-background command: it returns only when the human is not typing and nothing new arrived for 60 s,
+background command: it returns only when the human is not typing and nothing new arrived for 8 s,
 so the agent never acts on half a batch. Pasting into the pane opens a comment with the pasted
 text, `e` writes a long note in $EDITOR, and an action prompt left empty sends itself after 45 s.

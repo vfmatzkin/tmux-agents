@@ -471,7 +471,7 @@ def main():
     s = sub.add_parser("rm"); s.add_argument("ids", type=int, nargs="+"); s.set_defaults(f=cmd_rm)
     s = sub.add_parser("ls"); s.add_argument("--json", action="store_true"); s.set_defaults(f=cmd_ls)
     s = sub.add_parser("watch"); s.add_argument("--all", action="store_true"); s.set_defaults(f=cmd_watch)
-    s = sub.add_parser("wait"); s.add_argument("--quiet", type=int, default=60); s.set_defaults(f=cmd_wait)
+    s = sub.add_parser("wait"); s.add_argument("--quiet", type=int, default=8); s.set_defaults(f=cmd_wait)
     s = sub.add_parser("tui"); s.add_argument("--sessions"); s.set_defaults(f=cmd_tui)
     s = sub.add_parser("pane"); s.add_argument("--sessions"); s.add_argument("--width", type=int, default=56)
     s.set_defaults(f=cmd_pane)
