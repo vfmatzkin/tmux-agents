@@ -1,0 +1,486 @@
+#!/usr/bin/env bash
+# tm -- tmux for coding agents, as verbs a script or an LLM can call without guessing.
+#
+#   tm ls [--json]                                 every pane: state, age, cmd, branch, cwd, title
+#   tm state <target>                              one line; exit 0 idle, 1 busy, 2 shell, 3 proc, 4 dead, 5 gone
+#   tm peek <target> [-n N] [--new] [--all]        screen tail, blank lines stripped; --new = only since last peek
+#   tm wait <target> [--timeout S] [--settle N]    block until the agent is idle, then print what is new
+#   tm send <target> (-f FILE | TEXT...) [--wait]  type + submit, verified (paste hint, swallowed Enter)
+#   tm run <target> [--timeout S] -- CMD...        run in a shell pane, return only its output
+#   tm spawn <session> <window> <cwd> [--prompt-file F] -- CMD...   new window, launch, confirm takeover
+#   tm new <session> [-c DIR] [-n WINDOW]          detached session
+#   tm resolve <query>                             canonical session:window.pane for a name or substring
+#
+# Targets: %id, session, session:window, session:window.pane (window by index or name), or a
+# unique substring of "session:window". A miss or an ambiguity lists the candidates instead of
+# tmux's silent fallback to the active window.
+#
+# State comes from agent-scan.sh (terminal title glyph), the one classifier the plugin uses.
+# pane_current_command alone is wrong for agents: it reads as a shell while the agent runs a
+# tool, so a pane 20 minutes into real work looks like a bare prompt.
+#
+# There is no kill verb. Tearing down is a human decision.
+set -uo pipefail
+export LC_ALL=${LC_ALL:-en_US.UTF-8}
+
+DIR=$(cd "$(dirname "$(readlink "${BASH_SOURCE[0]}" || printf '%s' "${BASH_SOURCE[0]}")")" && pwd)
+[ -f "$DIR/helpers.sh" ] || DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$DIR/helpers.sh"
+
+SHELL_CMDS='^(-?zsh|-?bash|sh|fish|login|dash)$'
+STATE_DIR=${TM_STATE_DIR:-${TMPDIR:-/tmp}/tm-state}
+mkdir -p "$STATE_DIR/peek"
+
+die() { printf 'tm: %s\n' "$*" >&2; exit "${2:-64}"; }
+usage() { sed -n '2,/^set -uo/p' "${BASH_SOURCE[0]}" | grep '^#' | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+# ---------------------------------------------------------------- scan / state
+
+# The terminal title is NOT a busy signal: Claude Code keeps "✳ <title>" through a whole turn.
+# pane_current_command is not one either: it reads as a shell while a tool runs. The screen is.
+# An agent is busy when a spinner line ("Verb… (12s · ...)" or "esc to interrupt") sits above
+# its composer, idle otherwise. That is what a human looks at, so it is what this reads.
+AGENT_CMD='^([0-9]+(\.[0-9]+)+|claude|codex|node)$'
+BANNER_RE='bypass permissions|shift\+tab to cycle|for shortcuts|auto mode on|^[[:space:]]*❯'
+BUSY_RE='esc to interrupt|…[[:space:]]*\([0-9]|Working \([0-9]'
+COMPOSER_RE='^[[:space:]]*(❯|›)'
+
+# state<TAB>composer for one pane, from its screen. composer = text | empty | -
+classify() {
+	local t="$1" cmd="$2" title="$3" dead="$4" scr agent=0 region composer=- st
+	[ "$dead" = 1 ] && { printf 'dead\t-'; return; }
+	scr=$(tmux capture-pane -p -J -t "$t" 2>/dev/null | grep -vE '^[[:space:]]*$')
+	[[ "$cmd" =~ $AGENT_CMD || "$title" == ✳* ]] && agent=1
+	[ "$agent" = 0 ] && printf '%s' "$scr" | tail -8 | grep -qE "$BANNER_RE" && agent=1
+	if [ "$agent" = 0 ]; then
+		[[ "$cmd" =~ $SHELL_CMDS ]] && printf 'shell\t-' || printf 'proc\t-'
+		return
+	fi
+	region=$(printf '%s\n' "$scr" | awk -v re="$COMPOSER_RE" '
+		{ l[NR] = $0 } END { last = NR; for (i = NR; i >= 1; i--) if (l[i] ~ re) { last = i; break }
+		for (i = 1; i < last; i++) print l[i]; if (last <= NR) print "\001" l[last] }')
+	if printf '%s\n' "$region" | grep -v $'^\001' | tail -15 | grep -qE "$BUSY_RE"; then st=busy; else st=idle; fi
+	if printf '%s\n' "$region" | grep -E $'^\001' | tail -1 | grep -qE "$COMPOSER_RE"'[[:space:]]+.{4,}'; then composer=text; else composer=empty; fi
+	printf '%s\t%s' "$st" "$composer"
+}
+
+# One row per pane, tab separated:
+#   1 target 2 session 3 window index 4 window name 5 pane index 6 cmd 7 cwd 8 title
+#   9 dead 10 state 11 epoch (last state change seen by tm) 12 pane id 13 composer
+scan() {
+	local statefile="$STATE_DIR/scan.state" newstate now t s wi wn pi cmd cwd title dead id st comp prev_st prev_ep ep
+	newstate=$(mktemp "$STATE_DIR/scan.XXXXXX"); now=$(date +%s)
+	[ -f "$statefile" ] || : >"$statefile"
+	while IFS=$'\t' read -r t s wi wn pi cmd cwd title dead id; do
+		IFS=$'\t' read -r st comp < <(classify "$t" "$cmd" "$title" "$dead")
+		prev_st=$(awk -F'\t' -v t="$t" '$1 == t { print $2 }' "$statefile")
+		prev_ep=$(awk -F'\t' -v t="$t" '$1 == t { print $3 }' "$statefile")
+		if [ "$prev_st" = "$st" ] && [ -n "$prev_ep" ]; then ep="$prev_ep"; else ep="$now"; fi
+		printf '%s\t%s\t%s\n' "$t" "$st" "$ep" >>"$newstate"
+		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "$s" "$wi" "$wn" "$pi" "$cmd" "$cwd" "$title" "$dead" "$st" "$ep" "$id" "$comp"
+	done < <(tmux list-panes -a -F \
+		'#{session_name}:#{window_index}.#{pane_index}	#{session_name}	#{window_index}	#{window_name}	#{pane_index}	#{pane_current_command}	#{pane_current_path}	#{pane_title}	#{pane_dead}	#{pane_id}')
+	mv "$newstate" "$statefile"
+}
+
+# Every pane as "session:index.pane<TAB>session:name.pane<TAB>id<TAB>active", for resolution.
+targets() {
+	tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index}	#{session_name}:#{window_name}.#{pane_index}	#{pane_id}	#{window_active}#{pane_active}' 2>/dev/null
+}
+
+# Resolve a query to one canonical session:window.pane. Prints candidates on miss/ambiguity.
+resolve() {
+	local q="$1" all hits n
+	[ -n "$q" ] || die "empty target"
+	all=$(targets)
+	[ -n "$all" ] || die "no tmux server running" 5
+	if [[ "$q" == %* ]]; then
+		hits=$(printf '%s\n' "$all" | awk -F'\t' -v q="$q" '$3 == q { print $1 }')
+	else
+		hits=$(printf '%s\n' "$all" | awk -F'\t' -v q="$q" '
+			function keep(t) { out = out (out ? "\n" : "") t }
+			# exact pane
+			$1 == q || $2 == q { keep($1); done = 1; next }
+			{ rows[NR] = $0 }
+			END {
+				if (done) { print out; exit }
+				# exact window -> its active pane; exact session -> active window, active pane
+				for (i = 1; i <= NR; i++) {
+					split(rows[i], f, "\t")
+					split(f[1], a, /[:.]/); split(f[2], b, /[:.]/)
+					win_idx = a[1] ":" a[2]; win_name = b[1] ":" b[2]
+					if ((win_idx == q || win_name == q) && substr(f[4], 2, 1) == "1") { keep(f[1]); done = 1 }
+				}
+				if (done) { print out; exit }
+				for (i = 1; i <= NR; i++) {
+					split(rows[i], f, "\t"); split(f[1], a, /[:.]/)
+					if (a[1] == q && f[4] == "11") { keep(f[1]); done = 1 }
+				}
+				if (done) { print out; exit }
+				# substring of "session:name" -> collapse to windows, keep active panes
+				for (i = 1; i <= NR; i++) {
+					split(rows[i], f, "\t")
+					if (index(f[2], q) && substr(f[4], 2, 1) == "1") keep(f[1])
+				}
+				print out
+			}')
+	fi
+	n=$(printf '%s' "$hits" | grep -c .)
+	if [ "$n" -eq 1 ]; then printf '%s\n' "$hits"; return 0; fi
+	if [ "$n" -eq 0 ]; then
+		printf 'tm: no pane matches "%s". Panes:\n' "$q" >&2
+	else
+		printf 'tm: "%s" is ambiguous (%s windows). Candidates:\n' "$q" "$n" >&2
+		all=$(printf '%s\n' "$all" | grep -F -f <(printf '%s\n' "$hits"))
+	fi
+	printf '%s\n' "$all" | awk -F'\t' '{ printf "  %-32s %s\n", $1, $2 }' >&2
+	exit 5
+}
+
+state_row() { scan | awk -F'\t' -v t="$1" '$1 == t'; }
+state_of() { local r; r=$(state_row "$1"); [ -n "$r" ] && printf '%s' "$r" | cut -f10 || printf 'gone'; }
+composer_of() { state_row "$1" | cut -f13; }
+state_rc() { case "$1" in idle) return 0 ;; busy) return 1 ;; shell) return 2 ;; proc) return 3 ;; dead) return 4 ;; *) return 5 ;; esac; }
+
+age() {
+	local e="$1" d
+	[ -n "$e" ] || { printf -- '-'; return; }
+	d=$(( $(date +%s) - e ))
+	if [ "$d" -lt 60 ]; then printf '%ss' "$d"
+	elif [ "$d" -lt 3600 ]; then printf '%sm' $((d / 60))
+	else printf '%sh%02dm' $((d / 3600)) $(((d % 3600) / 60)); fi
+}
+
+branch_of() { git -C "$1" --no-optional-locks rev-parse --abbrev-ref HEAD 2>/dev/null || printf -- '-'; }
+
+# ---------------------------------------------------------------- screen
+
+# Screen text with blank lines dropped. --all pulls the whole scrollback.
+screen() {
+	local t="$1" all="${2:-0}"
+	if [ "$all" = 1 ]; then tmux capture-pane -p -J -S - -t "$t" 2>/dev/null
+	else tmux capture-pane -p -J -t "$t" 2>/dev/null; fi | grep -vE '^[[:space:]]*$'
+}
+
+# Content only: drop the composer and status chrome an agent TUI redraws at the bottom, so two
+# captures of an unchanged transcript compare equal.
+content() {
+	awk '
+		{ sub(/[[:space:]]+$/, ""); lines[NR] = $0 }
+		END {
+			last = NR
+			for (i = NR; i >= 1; i--) if (lines[i] ~ /^[[:space:]]*(❯|>)([[:space:]]|$)/) { last = i - 1; break }
+			for (i = 1; i <= last; i++)
+				if (lines[i] !~ /^[[:space:]]*[─━═]+[[:space:]]*$/ && lines[i] !~ /…[[:space:]]*\([0-9]/ && lines[i] !~ /^[[:space:]]*[0-9]+ tokens[[:space:]]*$/) print lines[i]
+		}'
+}
+
+peek_key() { printf '%s' "$1" | tr -c 'A-Za-z0-9_.-' '_'; }
+
+# Print what changed since the previous peek of this target. Anchors on the longest tail of
+# the previous content that still appears verbatim, so a scrolled transcript still diffs.
+peek_new() {
+	local t="$1" n="$2" key cur prev
+	key="$STATE_DIR/peek/$(peek_key "$t")"
+	cur=$(screen "$t" 1 | content)
+	prev=$([ -f "$key" ] && cat "$key")
+	printf '%s\n' "$cur" >"$key"
+	printf '%s\n' "$cur" | python3 -c '
+import sys
+cur = sys.stdin.read().splitlines()
+prev = sys.argv[1].splitlines()
+n = int(sys.argv[2])
+if not prev:
+    print("(first peek of this pane; showing the tail)")
+    print("\n".join(cur[-n:])); sys.exit()
+for k in range(min(len(prev), 40), 2, -1):
+    block = prev[-k:]
+    for i in range(len(cur) - k, -1, -1):
+        if cur[i:i + k] == block:
+            new = cur[i + k:]
+            if not new: print("(nothing new)")
+            else: print("\n".join(new[-n:] if n else new))
+            sys.exit()
+print("(no anchor from the previous peek; showing the tail)")
+print("\n".join(cur[-n:]))' "$prev" "$n"
+}
+
+# ---------------------------------------------------------------- verbs
+
+cmd_ls() {
+	local json=0 a filter=""
+	for a in "$@"; do case "$a" in --json) json=1 ;; -h|--help) usage ;; -*) die "ls: unknown option $a" ;; *) filter="${filter:+$filter|}$a" ;; esac; done
+	local rows
+	rows=$(scan | sort -t$'\t' -k2,2 -k3,3n -k5,5n)
+	[ -n "$filter" ] && rows=$(printf '%s\n' "$rows" | awk -F'\t' -v f="^($filter)$" '$2 ~ f')
+	[ -n "$rows" ] || die "no tmux server running" 5
+	if [ "$json" = 1 ]; then
+		printf '%s\n' "$rows" | while IFS=$'\t' read -r t s wi wn pi cmd cwd title _ st ep _ comp; do
+			printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "$s" "$wi" "$wn" "$pi" "$cmd" "$cwd" "$title" "$st" "$ep" "$(branch_of "$cwd")" "$comp"
+		done | python3 -c '
+import sys, json
+out = []
+for line in sys.stdin.read().splitlines():
+    t, s, wi, wn, pi, cmd, cwd, title, st, ep, br, comp = line.split("\t")
+    out.append(dict(target=t, session=s, window=int(wi), window_name=wn, pane=int(pi), cmd=cmd, cwd=cwd,
+                    title=title, state=st, state_since=int(ep) if ep else None, branch=br, composer=comp))
+print(json.dumps(out, ensure_ascii=False, indent=1))'
+		return
+	fi
+	{
+		printf 'TARGET\tWINDOW\tSTATE\tAGE\tCMD\tBRANCH\tCWD\tTITLE\n'
+		printf '%s\n' "$rows" | while IFS=$'\t' read -r t s wi wn pi cmd cwd title _ st ep _; do
+			printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$t" "$wn" "$st" "$(age "$ep")" "$cmd" "$(branch_of "$cwd")" "${cwd/#$HOME/~}" "${title:0:70}"
+		done
+	} | column -t -s$'\t'
+}
+
+cmd_state() {
+	[ $# -ge 1 ] || die "state needs <target>"
+	local t r st ep
+	t=$(resolve "$1") || exit $?
+	r=$(state_row "$t"); st=$(printf '%s' "$r" | cut -f10); ep=$(printf '%s' "$r" | cut -f11)
+	[ -n "$st" ] || st=gone
+	printf '%s %s %s%s\n' "$t" "$st" "$(age "$ep")" "$([ "$(printf '%s' "$r" | cut -f13)" = text ] && printf ' (composer has text)')"
+	state_rc "$st"
+}
+
+cmd_peek() {
+	[ $# -ge 1 ] || die "peek needs <target> [-n N] [--new] [--all]"
+	local q="$1" n=30 new=0 all=0; shift
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			-n) n="$2"; shift ;;
+			-n*) n="${1#-n}" ;;
+			--new) new=1 ;;
+			--all) all=1; n=0 ;;
+			*) die "peek: unknown option $1" ;;
+		esac; shift
+	done
+	local t; t=$(resolve "$q") || exit $?
+	if [ "$new" = 1 ]; then peek_new "$t" "$n"; return; fi
+	if [ "$n" = 0 ]; then screen "$t" "$all"; else screen "$t" "$all" | tail -n "$n"; fi
+}
+
+# Poll until the pane is idle for `settle` consecutive scans. Prints the new output on success.
+# Exit 124 on timeout, 4 dead, 2 if the agent exited to a shell.
+cmd_wait() {
+	[ $# -ge 1 ] || die "wait needs <target> [--timeout S] [--settle N] [--quiet]"
+	local q="$1" timeout=600 settle=2 quiet=0 interval=2; shift
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--timeout) timeout="$2"; shift ;;
+			--settle) settle="$2"; shift ;;
+			--interval) interval="$2"; shift ;;
+			--quiet|-q) quiet=1 ;;
+			*) die "wait: unknown option $1" ;;
+		esac; shift
+	done
+	local t st start idle=0; start=$(date +%s)
+	t=$(resolve "$q") || exit $?
+	while :; do
+		st=$(state_of "$t")
+		case "$st" in
+			idle) idle=$((idle + 1)); [ "$idle" -ge "$settle" ] && break ;;
+			busy) idle=0 ;;
+			dead|gone) printf 'tm: %s is %s\n' "$t" "$st" >&2; state_rc "$st"; return ;;
+			shell|proc) idle=0; printf 'tm: %s is a %s, not an agent (cmd=%s)\n' "$t" "$st" "$(state_row "$t" | cut -f6)" >&2; state_rc "$st"; return ;;
+		esac
+		if [ $(( $(date +%s) - start )) -ge "$timeout" ]; then
+			printf 'tm: timeout after %ss, %s still %s\n' "$timeout" "$t" "$st" >&2
+			[ "$quiet" = 1 ] || peek_new "$t" 40
+			return 124
+		fi
+		sleep "$interval"
+	done
+	printf 'tm: %s idle after %ss\n' "$t" $(( $(date +%s) - start )) >&2
+	[ "$quiet" = 1 ] || peek_new "$t" 0
+}
+
+composer_has_text() { [ "$(composer_of "$1")" = text ]; }
+paste_hint_shown() { tmux capture-pane -p -t "$1" 2>/dev/null | grep -qi 'paste again to expand'; }
+
+# Type text into a pane and submit it. For an agent pane, submission is confirmed by the state
+# flipping to busy; a multi-line paste swallows the first Enter, so Enter is re-sent while the
+# composer still holds text. For a shell pane it is send + Enter.
+cmd_send() {
+	[ $# -ge 2 ] || die "send needs <target> (-f FILE | TEXT...) [--wait] [--timeout S]"
+	local q="$1" file="" text="" wait=0 timeout=600 force=0; shift
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			-f|--file) file="$2"; shift ;;
+			--wait) wait=1 ;;
+			--timeout) timeout="$2"; shift ;;
+			--force) force=1 ;;
+			--) shift; text="$*"; break ;;
+			*) text="${text:+$text }$1" ;;
+		esac; shift
+	done
+	if [ -n "$file" ]; then
+		[ -s "$file" ] || die "file missing or empty: $file"
+		text=$(cat "$file")
+	fi
+	[ -n "$text" ] || die "nothing to send"
+	local t st; t=$(resolve "$q") || exit $?
+	st=$(state_of "$t")
+	case "$st" in
+		dead|gone) die "$t is $st" 4 ;;
+		busy) [ "$force" = 1 ] || printf 'tm: note: %s is busy; the message queues behind the current turn\n' "$t" >&2 ;;
+	esac
+	peek_new "$t" 0 >/dev/null 2>&1   # snapshot so --wait reports only the reply
+
+	if [ "$(printf '%s' "$text" | wc -l)" -gt 0 ]; then
+		printf '%s' "$text" | tmux load-buffer -b tm-send - || die "load-buffer failed"
+		tmux paste-buffer -b tm-send -d -p -t "$t" || die "paste-buffer failed for $t"
+	else
+		tmux send-keys -t "$t" -l -- "$text" || die "send-keys failed for $t"
+	fi
+	sleep 0.5
+
+	if [ "$st" = shell ] || [ "$st" = proc ]; then
+		tmux send-keys -t "$t" Enter
+		printf 'tm: sent to %s (%s)\n' "$t" "$st"
+		return 0
+	fi
+
+	local i j
+	for ((i = 0; i < 4; i++)); do
+		tmux send-keys -t "$t" Enter
+		for ((j = 0; j < 6; j++)); do
+			sleep 0.5
+			if [ "$(state_of "$t")" = busy ]; then
+				printf 'tm: submitted to %s\n' "$t" >&2
+				[ "$wait" = 1 ] && { cmd_wait "$t" --timeout "$timeout"; return $?; }
+				return 0
+			fi
+		done
+		if [ "$st" = busy ] && ! paste_hint_shown "$t" && ! composer_has_text "$t"; then
+			printf 'tm: queued on %s (it was already busy)\n' "$t" >&2
+			[ "$wait" = 1 ] && { cmd_wait "$t" --timeout "$timeout"; return $?; }
+			return 0
+		fi
+		paste_hint_shown "$t" || composer_has_text "$t" || break
+	done
+	if [ "$(state_of "$t")" = busy ]; then printf 'tm: submitted to %s\n' "$t" >&2; return 0; fi
+	printf 'tm: WARN %s did not go busy; the text may still sit in the composer. Screen tail:\n' "$t" >&2
+	screen "$t" | tail -6 >&2
+	return 1
+}
+
+# Run a shell command in a shell pane and print only its output, delimited by markers.
+cmd_run() {
+	[ $# -ge 2 ] || die "run needs <target> [--timeout S] -- CMD..."
+	local q="$1" timeout=120 cmd="" force=0; shift
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--timeout) timeout="$2"; shift ;;
+			--force) force=1 ;;
+			--) shift; cmd="$*"; break ;;
+			*) cmd="${cmd:+$cmd }$1" ;;
+		esac; shift
+	done
+	[ -n "$cmd" ] || die "run: no command"
+	local t st; t=$(resolve "$q") || exit $?
+	st=$(state_of "$t")
+	[ "$st" = shell ] || [ "$force" = 1 ] || die "$t is $st, not a shell (use tm send for agents, --force to override)" 2
+	local tok begin end line; tok="$$$(date +%s)"
+	begin="__TM_BEGIN_${tok}__"; end="__TM_END_${tok}__"
+	# A subshell, so a stray `exit` in CMD ends the command, not the pane.
+	line="printf '\\n%s\\n' $begin; ( $cmd ); __tm_rc=\$?; printf '\\n%s rc=%s\\n' $end \$__tm_rc"
+	tmux send-keys -t "$t" -l -- "$line" || die "send-keys failed"
+	tmux send-keys -t "$t" Enter
+	local start out; start=$(date +%s)
+	while :; do
+		out=$(tmux capture-pane -p -J -S -3000 -t "$t" 2>/dev/null)
+		if printf '%s\n' "$out" | grep -qE "^$end rc=[0-9]+$"; then
+			printf '%s\n' "$out" | awk -v b="$begin" -v e="$end" '
+				$0 == b { on = 1; buf = ""; next }
+				on && index($0, e " rc=") == 1 { rc = substr($0, length(e) + 5); done = 1; exit }
+				on { buf = buf $0 "\n" }
+				END { sub(/\n$/, "", buf); if (buf != "") print buf; exit (done ? rc : 1) }'
+			return
+		fi
+		[ $(( $(date +%s) - start )) -ge "$timeout" ] && { printf 'tm: run timed out after %ss on %s\n' "$timeout" "$t" >&2; return 124; }
+		tmux display-message -p -t "$t" '' >/dev/null 2>&1 || { printf 'tm: %s disappeared while running\n' "$t" >&2; return 4; }
+		sleep 0.5
+	done
+}
+
+wait_for() {
+	local t="$1" want="$2" ticks="${3:-60}" i cmd
+	for ((i = 0; i < ticks; i++)); do
+		[ "$(tmux display-message -p -t "$t" '#{pane_dead}' 2>/dev/null)" = 1 ] && return 1
+		cmd=$(tmux display-message -p -t "$t" '#{pane_current_command}' 2>/dev/null)
+		case "$want" in
+			shell) [[ "$cmd" =~ $SHELL_CMDS ]] && return 0 ;;
+			takeover) [[ -n "$cmd" && ! "$cmd" =~ $SHELL_CMDS ]] && return 0 ;;
+		esac
+		sleep 0.5
+	done
+	return 1
+}
+
+# New window running CMD, with an optional prompt file appended as the last quoted argument.
+# Verified: waits for a real shell, sends the launch line, confirms the CLI owns the pane.
+cmd_spawn() {
+	[ $# -ge 4 ] || die "spawn needs <session> <window> <cwd> [--prompt-file F] -- CMD..."
+	local session="$1" label cwd="$3" prompt="" cmd; label=$(printf '%s' "$2" | tr -c 'A-Za-z0-9_-' '-' | sed 's/-\{2,\}/-/g; s/^-//; s/-$//'); shift 3
+	while [ $# -gt 0 ]; do
+		case "$1" in
+			--prompt-file) prompt="$2"; shift ;;
+			--) shift; cmd="$*"; break ;;
+			*) cmd="${cmd:+$cmd }$1" ;;
+		esac; shift
+	done
+	[ -n "$label" ] || die "window name sanitizes to empty"
+	[ -d "$cwd" ] || die "cwd does not exist: $cwd"
+	[ -n "$cmd" ] || die "spawn: no command"
+	if [ -n "$prompt" ]; then [ -s "$prompt" ] || die "prompt file missing or empty: $prompt"; fi
+	tmux has-session -t "$session" 2>/dev/null || tmux new-session -d -s "$session" -n "$label" -c "$cwd" -x 200 -y 50 || die "could not create session $session"
+	local t="$session:$label"
+	if tmux list-windows -t "$session" -F '#{window_name}' | grep -qx "$label"; then
+		[[ "$(tmux display-message -p -t "$t" '#{pane_current_command}')" =~ $SHELL_CMDS ]] || die "window already exists and is busy: $t"
+	else
+		tmux new-window -t "$session" -n "$label" -c "$cwd" || die "new-window failed for $t"
+	fi
+	wait_for "$t" shell || die "no usable shell in $t"
+	[ -n "$prompt" ] && cmd="$cmd \"\$(cat '$prompt')\""
+	tmux send-keys -t "$t" -l -- "$cmd" || die "send-keys failed for $t"
+	tmux send-keys -t "$t" Enter
+	if wait_for "$t" takeover; then
+		printf 'tm: OK %s running %s\n' "$t" "$(tmux display-message -p -t "$t" '#{pane_current_command}')"
+		return 0
+	fi
+	printf 'tm: FAIL %s -- the command never took over the pane. Screen tail:\n' "$t" >&2
+	screen "$t" | tail -6 >&2
+	return 1
+}
+
+cmd_new() {
+	[ $# -ge 1 ] || die "new needs <session> [-c DIR] [-n WINDOW]"
+	local session="$1" dir="$PWD" name="main"; shift
+	while [ $# -gt 0 ]; do
+		case "$1" in -c) dir="$2"; shift ;; -n) name="$2"; shift ;; *) die "new: unknown option $1" ;; esac; shift
+	done
+	tmux has-session -t "$session" 2>/dev/null && die "session exists: $session"
+	tmux new-session -d -s "$session" -n "$name" -c "$dir" -x 200 -y 50 || die "could not create $session"
+	printf 'tm: created %s:%s in %s\n' "$session" "$name" "$dir"
+}
+
+cmd_resolve() { [ $# -ge 1 ] || die "resolve needs <query>"; resolve "$1"; }
+
+[ $# -ge 1 ] || usage 64
+verb="$1"; shift
+case "$verb" in
+	ls) cmd_ls "$@" ;;
+	state) cmd_state "$@" ;;
+	peek) cmd_peek "$@" ;;
+	wait) cmd_wait "$@" ;;
+	send) cmd_send "$@" ;;
+	run) cmd_run "$@" ;;
+	spawn) cmd_spawn "$@" ;;
+	new) cmd_new "$@" ;;
+	resolve) cmd_resolve "$@" ;;
+	-h|--help|help) usage ;;
+	*) die "unknown verb: $verb (try tm --help)" ;;
+esac
