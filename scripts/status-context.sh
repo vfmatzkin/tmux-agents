@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Right-hand status segment: git branch and dirty state for the active pane's
-# directory, plus how many agents are waiting on you across the whole server.
+# directory (unless @agents-status-branch is off), plus how many agents are waiting on you across the whole server.
 # Takes the pane path as $1 so tmux can hand us the active pane's cwd.
 set -uo pipefail
 
@@ -12,7 +12,7 @@ out=""
 if [ -n "$cwd" ] && [ ! -d "$cwd" ]; then
 	# the directory was deleted underneath a live pane, usually a removed worktree
 	out="#[fg=red]✗ gone#[default]"
-elif [ -n "$cwd" ]; then
+elif [ -n "$cwd" ] && [ "$(tmux show -gv @agents-status-branch 2>/dev/null || echo on)" != off ]; then
 	branch=$(git -C "$cwd" --no-optional-locks rev-parse --abbrev-ref HEAD 2>/dev/null || true)
 	if [ -n "$branch" ]; then
 		dirty=""
@@ -24,7 +24,7 @@ fi
 waiting=$("$DIR/agent-scan.sh" 2>/dev/null | awk -F'\t' '$10 == "idle" { n++ } END { print n + 0 }')
 if [ "${waiting:-0}" -gt 0 ]; then
 	[ -n "$out" ] && out="$out  "
-	out="$out#[fg=yellow]${waiting}✳#[default]"
+	out="$out#[fg=yellow]${waiting}✱#[default]"
 fi
 
 printf '%s' "$out"

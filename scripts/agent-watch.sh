@@ -61,17 +61,30 @@ while tmux has-session 2>/dev/null; do
 				if (c == settle && index(focus, " " $1 " ") == 0) printf "%s\t%s\n", $1, $11
 			}' "$state" "$scan" \
 			| while IFS=$'\t' read -r target title; do
+				# marks the window until you visit it; the session bar and the
+				# windows line show it as a yellow dot
+				tmux set -w -t "${target%.*}" @agents-unseen 1 2>/dev/null
 				body=$(printf '%s' "$title" | sed 's/^[^[:alnum:]]*[[:space:]]*//')
-				tmux display-message "✳ $target is waiting: $body" 2>/dev/null
+				tmux display-message "✱ $target is waiting: $body" 2>/dev/null
 				if [ -n "$notify_cmd" ]; then
-					printf '✳ %s is waiting\n%s\n' "$target" "$body" | sh -c "$notify_cmd" >/dev/null 2>&1 &
+					printf '✱ %s is waiting\n%s\n' "$target" "$body" | sh -c "$notify_cmd" >/dev/null 2>&1 &
 				fi
 				if [ "$notify_desktop" = on ] && command -v osascript >/dev/null 2>&1; then
-					osascript -e "display notification \"${body//\"/}\" with title \"✳ $target is waiting\"" >/dev/null 2>&1 &
+					osascript -e "display notification \"${body//\"/}\" with title \"✱ $target is waiting\"" >/dev/null 2>&1 &
 				fi
 			done
 		[ -f "$next" ] && mv "$next" "$state"
 	fi
+
+	# a window you are looking at has nothing unseen; the hooks clear this at
+	# once, this catches whatever they miss
+	# (by window id: session names can hold spaces)
+	for w in $(tmux list-windows -a -F '#{?#{&&:#{window_active},#{session_attached}},#{window_id},}' 2>/dev/null); do
+		tmux set -wu -t "$w" @agents-unseen 2>/dev/null
+	done
+
+	# keeps the picker's resources cache warm; a stat unless it is 30 s old
+	"$DIR/resources.sh" kick 30 >/dev/null 2>&1
 
 	first=0
 	sleep "$interval"

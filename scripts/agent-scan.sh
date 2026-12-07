@@ -8,6 +8,12 @@
 # title: it starts with @agents-idle-glyph while the agent waits on you, and
 # with something else (an animated spinner) while it works.
 #
+# tmux's own window_activity is useless for "how long has this been idle":
+# a live Claude Code pane keeps writing to its pty (cursor blink, title
+# refresh) even while idle, so it reads as "now" almost always. Instead this
+# tracks, in a small state file, the last time each pane's own idle/busy/none
+# state actually changed, and that is what gets reported as its activity.
+#
 # Output is one tab separated row per pane:
 #   1 target        session:window.pane
 #   2 session
@@ -20,6 +26,7 @@
 #   9 cwd exists      1 | 0
 #  10 state           idle | busy | none
 #  11 pane title
+#  12 activity epoch  unix time the pane's state last changed
 set -uo pipefail
 
 DIR=$(cd "$(dirname "$0")" && pwd)
@@ -28,6 +35,13 @@ DIR=$(cd "$(dirname "$0")" && pwd)
 pattern=$(opt @agents-command-pattern '^[0-9]+(\.[0-9]+)+$')
 glyph=$(opt @agents-idle-glyph '✳')
 
+dir=${TMPDIR:-/tmp}
+statefile=$dir/tmux-agents-scan.state
+now=$(date +%s)
+tmpscan=$(mktemp "$dir/tmux-agents-scan-cur.XXXXXX")
+newstate=$(mktemp "$dir/tmux-agents-scan-state.XXXXXX")
+trap 'rm -f "$tmpscan" "$newstate"' EXIT
+
 tmux list-panes -a -F \
 	'#{session_name}	#{window_index}	#{window_name}	#{pane_index}	#{pane_current_command}	#{window_panes}	#{pane_active}	#{pane_current_path}	#{pane_title}' \
 	| while IFS=$'\t' read -r s wi wn pi cmd np active cwd title; do
@@ -35,11 +49,24 @@ tmux list-panes -a -F \
 		if [ -d "$cwd" ]; then ok=1; else ok=0; fi
 		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
 			"$s" "$wi" "$wn" "$pi" "$cmd" "$np" "$active" "$cwd" "$ok" "$title"
-	done \
-	| awk -F'\t' -v pat="$pattern" -v glyph="$glyph" '
+	done >"$tmpscan"
+
+[ -f "$statefile" ] || : >"$statefile"
+
+# first file read is the previous scan's state (target, state, epoch), kept
+# only in memory; the second is this scan, which is what gets printed.
+# FILENAME, not FNR==NR: an empty state file (first run ever) breaks that
+# trick, since FNR and NR then stay in lockstep straight through the scan too
+awk -F'\t' -v pat="$pattern" -v glyph="$glyph" -v now="$now" -v newstate="$newstate" -v statefile="$statefile" '
+	FILENAME == statefile { prevstate[$1] = $2; prevepoch[$1] = $3; next }
 	{
 		state = "none"
 		if ($5 ~ pat) state = (index($10, glyph) == 1) ? "idle" : "busy"
-		printf "%s:%s.%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", \
-			$1, $2, $4, $1, $2, $3, $4, $6, $7, $8, $9, state, $10
-	}'
+		target = $1 ":" $2 "." $4
+		epoch = (target in prevepoch && prevstate[target] == state) ? prevepoch[target] : now
+		print target "\t" state "\t" epoch > newstate
+		printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", \
+			target, $1, $2, $3, $4, $6, $7, $8, $9, state, $10, epoch
+	}' "$statefile" "$tmpscan"
+
+mv "$newstate" "$statefile"
