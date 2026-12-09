@@ -216,8 +216,9 @@ set -g @agents-resume-command 'park resume "$AGENTS_TARGET"'
 `^P` on an agent pane, or on a folded window (its active pane), arms the park
 and a second `^P` runs it. On a parked pane, one `^P` resumes it. Both run in
 the background and tmux reports the result, since a park waits for the agent
-to exit. A pane counts as parked when the parked command lists it and no agent
-runs in it, and shows `○`. The list is read in the background with the
+to exit. A pane counts as parked when no agent runs in it and either the
+parked command lists it or its last line holds a staged `--resume <id>`
+command (what a park or a resurrect restore leaves). It shows `○`. The list is read in the background with the
 resources, so it can lag a few seconds behind.
 
 Parked rows are lavender. A session whose agents are all parked (none waiting
