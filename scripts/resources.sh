@@ -92,6 +92,16 @@ refresh() {
 		if [ -n "$parked" ]; then
 			bounded 3 sh -c "$parked" 2>/dev/null | awk 'NF { print "P\t" $1 }'
 		fi
+		# A shell whose last line holds a staged `--resume <session id>` is
+		# parked too, listed or not: lists keyed by address lose rows when
+		# panes move. -J joins a command wrapped across lines.
+		tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index}	#{pane_current_command}' 2>/dev/null \
+			| while IFS=$'\t' read -r t c; do
+				case $c in zsh | -zsh | bash | -bash | sh | fish) ;; *) continue ;; esac
+				tmux capture-pane -pJ -t "$t" 2>/dev/null \
+					| awk 'NF { l = $0 } END { exit !(l ~ /--resume [0-9a-f-]+/) }' \
+					&& printf 'P\t%s\n' "$t"
+			done
 		if [ "$stacks" = on ]; then
 			bounded 5 docker ps --format '{{.Label "com.docker.compose.project"}}	{{.Label "com.docker.compose.project.working_dir"}}' 2>/dev/null \
 				| awk -F'\t' '$1 != "" { n[$1 "\t" $2]++ } END { for (k in n) printf "S\t%s\t%d\n", k, n[k] }'
