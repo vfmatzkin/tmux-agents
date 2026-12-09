@@ -117,9 +117,11 @@ refresh() {
 	fi
 }
 
-# Status formats cannot read the cache, so the parked state goes into a
-# @agents-parked option on each window and session: "all" when it has parked
-# panes and no live agent, "some" when it has both, unset otherwise. Parked
+# Status formats cannot read the cache, so the parked state goes into
+# @agents-window-parked on each window and @agents-session-parked on each
+# session: "all" when it has parked panes and no live agent, "some" when it
+# has both, unset otherwise. Two names, since a format looking up an unset
+# window option falls back to the session one. Parked
 # means what the picker means: listed in the cache and no agent in the pane.
 # One source-file call, so a refresh is one tmux client, not one per window.
 mark_parked() {
@@ -136,8 +138,8 @@ mark_parked() {
 			else if ($1 in P) { WP[w]++; SP[$2]++ }
 		}
 		END {
-			for (w in W) printf "set -w%s -t %s @agents-parked %s\n", (WP[w] ? "" : "u"), q("=" w), (WP[w] ? v(WP[w], WL[w]) : "")
-			for (s in S) printf "set%s -t %s @agents-parked %s\n", (SP[s] ? "" : " -u"), q("=" s ":"), (SP[s] ? v(SP[s], SL[s]) : "")
+			for (w in W) printf "set -w%s -t %s @agents-window-parked %s\n", (WP[w] ? "" : "u"), q("=" w), (WP[w] ? v(WP[w], WL[w]) : "")
+			for (s in S) printf "set%s -t %s @agents-session-parked %s\n", (SP[s] ? "" : " -u"), q("=" s ":"), (SP[s] ? v(SP[s], SL[s]) : "")
 		}' >"$cmds"
 	[ -s "$cmds" ] && tmux source-file "$cmds" 2>/dev/null
 	rm -f "$cmds"
