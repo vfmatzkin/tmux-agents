@@ -88,12 +88,11 @@ if [ "$(opt @agents-session-bar off)" = on ]; then
 	sep='#[fg=themedarkgrey]│#[fg=themelightgrey]'
 	# a dot when an agent in one of its windows finished while you were away
 	unseen='#{W:#{@agents-unseen}}'
-	# parked (@agents-parked, kept by resources.sh): a lavender name when every
-	# agent in the session is parked, a lavender ○ when only some are
-	pkname='#{?#{==:#{@agents-parked},all},#[fg=colour183],}'
-	pkmark='#{?#{==:#{@agents-parked},some},#[fg=colour183] ○#[fg=themelightgrey],}'
-	item="#[range=session|#{session_id}] $pkname$sname#[fg=themelightgrey]$pkmark#{?$unseen,#[fg=themeyellow] ●#[fg=themelightgrey],} #[norange]$sep"
-	current="#[list=focus]#[range=session|#{session_id}]#[bg=themegreen]#[fg=themeblack]#[bold] $sname#{?#{@agents-parked}, ○,}#{?$unseen, ●,} #[norange]$base$sep#[list=on]"
+	# a lavender name when every agent in the session is parked
+	# (@agents-session-parked, kept by resources.sh)
+	pkname='#{?#{==:#{@agents-session-parked},all},#[fg=colour183],}'
+	item="#[range=session|#{session_id}] $pkname$sname#[fg=themelightgrey]#{?$unseen,#[fg=themeyellow] ●#[fg=themelightgrey],} #[norange]$sep"
+	current="#[list=focus]#[range=session|#{session_id}]#[bg=themegreen]#[fg=themeblack]#[bold] $sname#{?$unseen, ●,} #[norange]$base$sep#[list=on]"
 	badge="#[fg=themegreen]#[bold] #{?#{@agents-current-group},#{@agents-current-group},all} #[nobold]#[fg=themedarkgrey]│$base"
 	list="#[list=on]#[list=left-marker]<#[list=right-marker]>#[list=on]"
 	# A rule between the two lines, so they do not read as one: an overline
