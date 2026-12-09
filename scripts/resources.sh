@@ -92,14 +92,15 @@ refresh() {
 		if [ -n "$parked" ]; then
 			bounded 3 sh -c "$parked" 2>/dev/null | awk 'NF { print "P\t" $1 }'
 		fi
-		# A shell whose last line holds a staged `--resume <session id>` is
-		# parked too, listed or not: lists keyed by address lose rows when
-		# panes move. -J joins a command wrapped across lines.
+		# A shell with `--resume <session id>` on its visible screen is parked
+		# too, listed or not: a staged resume command (park, a resurrect
+		# restore) or the one Claude prints when it exits. Lists keyed by
+		# address lose rows when panes move. -J joins wrapped lines.
 		tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index}	#{pane_current_command}' 2>/dev/null \
 			| while IFS=$'\t' read -r t c; do
 				case $c in zsh | -zsh | bash | -bash | sh | fish) ;; *) continue ;; esac
 				tmux capture-pane -pJ -t "$t" 2>/dev/null \
-					| awk 'NF { l = $0 } END { exit !(l ~ /--resume [0-9a-f-]+/) }' \
+					| grep -Eq -- '--resume +[0-9a-f]+-[0-9a-f-]+' \
 					&& printf 'P\t%s\n' "$t"
 			done
 		if [ "$stacks" = on ]; then
