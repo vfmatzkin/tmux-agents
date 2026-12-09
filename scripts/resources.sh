@@ -107,6 +107,7 @@ refresh() {
 				| awk -F'\t' '$1 != "" { n[$1 "\t" $2]++ } END { for (k in n) printf "S\t%s\t%d\n", k, n[k] }'
 		fi
 	} >"$tmp" && mv "$tmp" "$CACHE"
+	mark_parked
 
 	# a stack is "stopping" until a refresh no longer finds it running
 	if [ -s "$STOPPING" ]; then
@@ -114,6 +115,32 @@ refresh() {
 			"$CACHE" "$STOPPING" >"$STOPPING.tmp" 2>/dev/null
 		mv "$STOPPING.tmp" "$STOPPING"
 	fi
+}
+
+# Status formats cannot read the cache, so the parked state goes into a
+# @agents-parked option on each window and session: "all" when it has parked
+# panes and no live agent, "some" when it has both, unset otherwise. Parked
+# means what the picker means: listed in the cache and no agent in the pane.
+# One source-file call, so a refresh is one tmux client, not one per window.
+mark_parked() {
+	local cmds=$CACHE.marks.$$
+	"$DIR/agent-scan.sh" 2>/dev/null | awk -F'\t' -v cache="$CACHE" '
+		BEGIN { while ((getline l < cache) > 0) { split(l, a, "\t"); if (a[1] == "P") P[a[2]] = 1 } }
+		function v(p, l) { return p ? (l ? "some" : "all") : "" }
+		# tmux config quoting: a double quoted target, with " and \ escaped.
+		# A bare "=name" does not resolve as a session there, "=name:" does.
+		function q(s) { gsub(/[\\"]/, "\\\\&", s); return "\"" s "\"" }
+		{
+			w = $2 ":" $3; W[w] = 1; S[$2] = 1
+			if ($10 != "none") { WL[w]++; SL[$2]++ }
+			else if ($1 in P) { WP[w]++; SP[$2]++ }
+		}
+		END {
+			for (w in W) printf "set -w%s -t %s @agents-parked %s\n", (WP[w] ? "" : "u"), q("=" w), (WP[w] ? v(WP[w], WL[w]) : "")
+			for (s in S) printf "set%s -t %s @agents-parked %s\n", (SP[s] ? "" : " -u"), q("=" s ":"), (SP[s] ? v(SP[s], SL[s]) : "")
+		}' >"$cmds"
+	[ -s "$cmds" ] && tmux source-file "$cmds" 2>/dev/null
+	rm -f "$cmds"
 }
 
 # After an action, the cache has to show its effect. A refresh already in
