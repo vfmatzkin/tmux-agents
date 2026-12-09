@@ -224,6 +224,7 @@ HK=$'\033[1;38;5;117m' # key
 HT=$'\033[38;5;252m'   # description, inactive tab
 HG=$'\033[38;5;248m'   # column heading, legend
 HA=$'\033[1;38;5;235;48;5;117m' # active tab
+HP=$'\033[38;5;183m'   # parked, same lavender as the rows
 H0=$'\033[0m'
 
 # $1: columns to wrap the resources line at; "-" leaves it out (sizing the
@@ -260,7 +261,7 @@ picker_header() {
 	printf ' %s  %s   %s  %s   %s  %s\n' "$(k '⇧↑↓')" "$(d 'nudge   ')" "$(k '^N')" "$(d 'new session  ')" "$(k '^G')" "$(d 'group')"
 	printf ' %s %s   %s  %s   %s  %s\n' "$(k '^⇧↑↓')" "$(d 'reorder ')" "$(k '^P')" "$(d 'park         ')" "$(k '^D')" "$(d 'stop stack')"
 	printf ' %s  %s\n' "$(k 'esc')" "$(d 'back')"
-	printf '%s' "${HG} ● here  ✱ waiting  ○ parked  ▸ folded  ◆ stack${H0}"
+	printf '%s' "${HG} ● here  ✱ waiting  ${HP}○ parked${HG}  ▸ folded  ◆ stack${H0}"
 }
 
 # The prompt is state: it names the elided path prefix by default, the
@@ -506,10 +507,10 @@ build_rows() {
 			S[n]=$2; WI[n]=$3; WN[n]=$4; PI[n]=$5; NP[n]=$6; P[n]=tilde($8); OK[n]=$9; ST[n]=$10
 			k = $2 SUBSEP $3
 			if (!(k in SEENW)) { SEENW[k] = 1; WCOUNT[$2]++ }
-			if ($10 == "idle") { WAIT[$2]++; WIDLE[k]++ }
-			if ($10 == "busy") WBUSY[k]++
+			if ($10 == "idle") { WAIT[$2]++; WIDLE[k]++; SACT[$2]++ }
+			if ($10 == "busy") { WBUSY[k]++; SACT[$2]++ }
 			# parked: listed as parked and back at a shell, so no agent runs in it
-			if (($1 in PARKED) && $10 == "none") { PPARK[$1] = 1; WPARK[k]++ }
+			if (($1 in PARKED) && $10 == "none") { PPARK[$1] = 1; WPARK[k]++; SPK[$2]++ }
 			if ($7 == 1) { APATH[k] = tilde($8); AOK[k] = $9 }
 			AEPOCH[k] = $12
 			for (j = 1; j <= ns; j++)
@@ -519,6 +520,8 @@ build_rows() {
 		}
 		END {
 			D="\033[38;5;250m"; R="\033[0m"; Y="\033[33m"; RD="\033[31m"; C="\033[36m"; G="\033[32m"
+			# parked gets its own hue, not just a dimmer grey, so it reads as a state
+			PC="\033[38;5;183m"
 			MARK = sprintf("%s●%s ", "\033[1;33m", R)
 			GAP = "  "
 
@@ -534,12 +537,24 @@ build_rows() {
 			usepfx = (cpn >= 2 && length(prefix) >= 6)
 			printf("%s", usepfx ? prefix : "") > pfile
 
-			sidx = -1; cs = ""; cw = ""
+			# A session whose agents are all parked (some parked, none idle or
+			# busy) sinks below the live ones. Each pass keeps the session order.
+			for (i = 1; i <= n; i++) SDOWN[S[i]] = (SPK[S[i]] > 0 && !SACT[S[i]])
+			sidx = -1
+			for (pass = 0; pass < 2; pass++) {
+			cs = ""; cw = ""
 			for (i = 1; i <= n; i++) {
+				if (SDOWN[S[i]] != pass) continue
 				if (S[i] != cs) {
 					cs = S[i]; cw = ""; sidx++
+					SC = SDOWN[S[i]] ? PC : C
 					tag = WAIT[S[i]] ? sprintf("  %s%d✱%s", Y, WAIT[S[i]], R) : ""
 					wtag = WAIT[S[i]] ? sprintf("  %d waiting", WAIT[S[i]]) : ""
+					# parked panes beside live ones still show, as a count
+					if (SPK[S[i]]) {
+						tag = tag sprintf("  %s%d○%s", PC, SPK[S[i]], R)
+						wtag = wtag sprintf("  %d parked", SPK[S[i]])
+					}
 					# ◆ a stack runs in a directory of this session, ◇ one is stopping
 					stag = SLIVE[S[i]] ? "  " G "◆" R : (SSTOP[S[i]] ? "  " D "◇" R : "")
 					if (stag != "") wtag = wtag (SLIVE[S[i]] ? "  stack" : "  stopping")
@@ -556,7 +571,7 @@ build_rows() {
 						# (✱/◐/space + space), so the index lines up either way
 						sind = sfold[S[i]] ? D "▸" R : D "▾" R
 						printf "%s\t%s%s %s%-2d%s %s%s%s%s\t%s%s%s\n", \
-							S[i], GAP, sind, D, sidx, R, C, S[i], R, tag, GAP, S[i], wtag
+							S[i], GAP, sind, D, sidx, R, SC, S[i], R, tag, GAP, S[i], wtag
 					}
 				}
 				# folded: none of this session windows/panes are shown
@@ -572,8 +587,15 @@ build_rows() {
 					# is inside it and the origin mark for any of its panes
 					leaf = !open
 					agg = WIDLE[k] ? "idle" : (WBUSY[k] ? "busy" : (WPARK[k] ? "parked" : "none"))
-					g = (!leaf) ? "  " : (agg == "idle") ? Y "✱ " R : (agg == "busy") ? D "◐ " R : (agg == "parked") ? D "○ " R : "  "
+					g = (!leaf) ? "  " : (agg == "idle") ? Y "✱ " R : (agg == "busy") ? D "◐ " R : (agg == "parked") ? PC "○ " R : "  "
 					sw = (!leaf) ? "" : (agg == "idle") ? "waiting" : (agg == "busy") ? "working" : (agg == "parked") ? "parked" : ""
+					# a folded window with live and parked panes: the second glyph
+					# column, a space otherwise, carries the parked mark
+					if (leaf && agg != "parked" && agg != "none" && WPARK[k]) {
+						g = substr(g, 1, length(g) - length(R) - 1) PC "○" R
+						sw = sw " parked"
+					}
+					wc = (leaf && agg == "parked") ? PC : D
 					wp = shortp(relp(APATH[k], S[i], !AOK[k]), 46)
 					pc = AOK[k] ? D : RD
 					wl = junk(WN[i]) ? base(APATH[k]) : WN[i]
@@ -583,7 +605,7 @@ build_rows() {
 						# This row stands in for its whole session, so it sits at the
 						# session indent. The fold marker moves to the end of the
 						# label rather than taking the column that indent needs.
-						lbl = sprintf("%s%s%s%s  %s%s%s", C, S[i], R, stag, D, wl, R)
+						lbl = sprintf("%s%s%s%s  %s%s%s", SC, S[i], R, stag, wc, wl, R)
 						if (multi) lbl = lbl sprintf(" %s%s%s", D, (open ? "▾" : "▸"), R)
 						if (wp != "") {
 							pad = 20 - length(S[i]) - length(wl) - (stag != "" ? 3 : 0)
@@ -595,21 +617,22 @@ build_rows() {
 							S[i], WI[i], m, g, D, sidx, R, lbl, \
 							m, S[i], D, WI[i], R, wl, APATH[k], sw, (AOK[k] ? "" : "gone"), act, wtag
 					} else
-						printf "%s:%s\t%s%s%s%s%-2s%s %-18s %s%s%s  %s\t%s%s  %s%s%s  %s  %s  %s %s  %s\n", \
-							S[i], WI[i], m, g, ind, D, WI[i], R, wl, pc, wp, R, act, \
+						printf "%s:%s\t%s%s%s%s%-2s%s %s %s%s%s  %s\t%s%s  %s%s%s  %s  %s  %s %s  %s\n", \
+							S[i], WI[i], m, g, ind, D, WI[i], R, sprintf("%s%-18s%s", wc, wl, R), pc, wp, R, act, \
 							m, S[i], D, WI[i], R, wl, APATH[k], sw, (AOK[k] ? "" : "gone"), act
 				}
 				if (NP[i] > 1 && index(expanded, " " S[i] ":" WI[i] " ") > 0) {
 					pk = (S[i] ":" WI[i] "." PI[i]) in PPARK
-					g = (ST[i] == "idle") ? Y "✱ " R : (ST[i] == "busy") ? D "◐ " R : pk ? D "○ " R : "  "
+					g = (ST[i] == "idle") ? Y "✱ " R : (ST[i] == "busy") ? D "◐ " R : pk ? PC "○ " R : "  "
 					sw = (ST[i] == "idle") ? "waiting" : (ST[i] == "busy") ? "working" : pk ? "parked" : ""
 					pp = shortp(relp(P[i], S[i], !OK[i]), 46)
 					pc = OK[i] ? D : RD
 					m = (S[i] ":" WI[i] "." PI[i] == orig) ? MARK : GAP
 					printf "%s:%s.%s\t%s%s    %s%-2s%s %-17s%s%s%s\t%s%s  %s%s.%s%s  %s  %s  %s %s\n", \
-						S[i], WI[i], PI[i], m, g, D, PI[i], R, "", pc, pp, R, \
+						S[i], WI[i], PI[i], m, g, (pk ? PC : D), PI[i], R, "", pc, pp, R, \
 						m, S[i], D, WI[i], PI[i], R, wl, P[i], sw, (OK[i] ? "" : "gone")
 				}
+			}
 			}
 		}'
 }

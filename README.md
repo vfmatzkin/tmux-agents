@@ -220,6 +220,12 @@ to exit. A pane counts as parked when the parked command lists it and no agent
 runs in it, and shows `○`. The list is read in the background with the
 resources, so it can lag a few seconds behind.
 
+Parked rows are lavender. A session whose agents are all parked (none waiting
+or working) sorts below the live ones, keeping its place among the other
+parked sessions. A live session with parked panes shows their count on its
+header (`2○`), and a folded window that mixes both shows `✱○` or `◐○`.
+Typing `parked` in the picker finds all of them.
+
 ## Install
 
 With [TPM](https://github.com/tmux-plugins/tpm), add to `~/.tmux.conf`:
