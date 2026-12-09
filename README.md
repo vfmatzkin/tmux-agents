@@ -281,6 +281,18 @@ With the session bar on, an agent that starts waiting while you are elsewhere
 puts a yellow `●` on its session in the bar, and on its window when
 `window-status-format` shows `#{@agents-unseen}`. Visiting the window clears it.
 
+Parked panes show in the bar too. Each resources refresh (every 30 s from the
+watcher, and right after a `^P`) sets `@agents-parked` on every window and
+session: `all` when it has parked panes and no live agent, `some` when it has
+both, unset otherwise. The session bar paints an `all` session's name
+lavender and puts a lavender `○` after a `some` one. The windows line is
+yours, so add it there if you want it:
+
+```tmux
+set -g window-status-format ' #I:#{?#{==:#{@agents-parked},all},#[fg=colour183]#W#[default],#W}#{?#{==:#{@agents-parked},some},#[fg=colour183] ○#[default],} '
+set -g window-status-current-format ' #I:#W#{?#{@agents-parked}, ○,} '
+```
+
 Example:
 
 ```tmux
