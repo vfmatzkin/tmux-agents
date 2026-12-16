@@ -209,7 +209,10 @@ sync_groups() {
 		| awk -F'\t' -v gf="$GROUPS_FILE" '
 			BEGIN { while ((getline l < gf) > 0) { split(l, a, "\t"); g[a[1]] = a[2] } }
 			{ print $1 "\t" g[$2] }')
-	tmux set -g @agents-current-group "$(tmux display -p '#{@agents-group}')"
+	# from the most recently active client: a bare display -p resolves to the
+	# newest session, so one created in the background would change the group
+	grp=$(tmux list-clients -F '#{client_activity}	#{@agents-group}' 2>/dev/null | sort -rn | head -1)
+	tmux set -g @agents-current-group "${grp#*$'\t'}"
 }
 
 # Shared by every mode that reruns from inside fzf. They inherit the file
@@ -674,11 +677,16 @@ fi
 # -------------------------------------------------------- default group mode
 # Run by the session-created hook agents.tmux sets when @agents-default-group
 # is on. Puts session $2 in that group unless it already has one (^N from a
-# named tab sets its own, and a restored session keeps what it had).
+# named tab sets its own, and a restored session keeps what it had). That one
+# still needs a sync: its label is in the file, but the new session has no
+# @agents-group yet, and the bar would fall back to "all".
 if [ "${1:-}" = "--default-group" ]; then
 	def=$(opt @agents-default-group '')
 	[ -n "$def" ] && [ -n "${2:-}" ] || exit 0
-	awk -F'\t' -v s="$2" '$1 == s { found = 1 } END { exit !found }' "$GROUPS_FILE" 2>/dev/null && exit 0
+	if awk -F'\t' -v s="$2" '$1 == s { found = 1 } END { exit !found }' "$GROUPS_FILE" 2>/dev/null; then
+		[ "$(opt @agents-session-bar off)" = on ] && sync_groups
+		exit 0
+	fi
 	set_group "$2" "$def"
 	exit 0
 fi
