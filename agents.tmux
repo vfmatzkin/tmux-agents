@@ -70,6 +70,13 @@ if [ "$(opt @agents-session-bar off)" = on ]; then
 	# visiting a window clears its unseen dot
 	tmux set-hook -g 'session-window-changed[75]' 'set -wu @agents-unseen'
 	tmux set-hook -g 'client-session-changed[75]' 'set -wu @agents-unseen'
+	# Under 100 columns (a phone) each line gets a twin below it, so every
+	# label is two rows tall to tap. tmux counts status lines per session, so
+	# the session follows the size of the client that last used it.
+	tall='set -F status "#{?#{e|<:#{client_width},100},4,2}"'
+	for h in client-resized client-attached client-session-changed client-active; do
+		tmux set-hook -g "$h[76]" "$tall"
+	done
 
 	# in the bar: not ignored, and in the current group (or no group is current)
 	show='#{||:#{==:#{@agents-current-group},},#{==:#{@agents-group},#{@agents-current-group}}}'
@@ -83,7 +90,8 @@ if [ "$(opt @agents-session-bar off)" = on ]; then
 	# Under 100 columns long names shorten to 12.
 	band=$(opt @agents-session-bar-bg colour235)
 	base="#[bg=$band]#[fg=themelightgrey]#[nobold]"
-	sname='#{?#{e|<:#{client_width},100},#{=/12/…:session_name},#{session_name}}'
+	narrow='#{e|<:#{client_width},100}'
+	sname="#{?$narrow,#{=/12/…:session_name},#{session_name}}"
 	# a bar after each session, so names with spaces do not run together
 	sep='#[fg=themedarkgrey]│#[fg=themelightgrey]'
 	# a dot when an agent in one of its windows finished while you were away
@@ -93,39 +101,82 @@ if [ "$(opt @agents-session-bar off)" = on ]; then
 	pkname='#{?#{==:#{@agents-session-parked},all},#[fg=colour183],}'
 	item="#[range=session|#{session_id}] $pkname$sname#[fg=themelightgrey]#{?$unseen,#[fg=themeyellow] ●#[fg=themelightgrey],} #[norange]$sep"
 	current="#[list=focus]#[range=session|#{session_id}]#[bg=themegreen]#[fg=themeblack]#[bold] $sname#{?$unseen, ●,} #[norange]$base$sep#[list=on]"
-	badge="#[fg=themegreen]#[bold] #{?#{@agents-current-group},#{@agents-current-group},all} #[nobold]#[fg=themedarkgrey]│$base"
+	# a group with an icon in @agents-group-icons ("name=icon ...") shows the icon
+	group='#{@agents-current-group}'
+	for pair in $(opt @agents-group-icons 'work=▣'); do
+		group="#{?#{==:#{@agents-current-group},${pair%%=*}},${pair#*=},$group}"
+	done
+	group="#{?#{@agents-current-group},$group,all}"
+	badge="#[fg=themegreen]#[bold] $group #[nobold]#[fg=themedarkgrey]│$base"
+	# the twins: same ranges and widths, text blanked to spaces
+	blank_name="#{R: ,#{w:$sname}}#{?$unseen,  ,}"
+	item_twin="#[range=session|#{session_id}] $blank_name #[norange]$sep"
+	current_twin="#[list=focus]#[range=session|#{session_id}]#[bg=themegreen] $blank_name #[norange]$base$sep#[list=on]"
+	badge_twin=" #{R: ,#{w:$group}} #[fg=themedarkgrey]│$base"
+	jump_button='' jump_twin=''
+	# A dedicated control range keeps the session and window clicks. Not 7 to 9:
+	# tmux binds those by default (9 is a "Kill pane?" menu).
+	if [ "$jump_key" != off ] && tmux bind-key -n MouseUp1Control3 run-shell -b "$SCRIPTS/pane-picker.sh" 2>/dev/null; then
+		jump_button="#[range=control|3]#[fg=themegreen]#[bold] ⌕ #[norange]$base$sep"
+		jump_twin="#[range=control|3]   #[norange]$base$sep"
+	fi
 	list="#[list=on]#[list=left-marker]<#[list=right-marker]>#[list=on]"
+	list_twin="#[list=on]#[list=left-marker] #[list=right-marker] #[list=on]"
 	# A rule between the two lines, so they do not read as one: an overline
 	# when the bar is the lower line, an underline when it is the upper.
 	line=$(opt @agents-session-bar-line top)
+	# with twins the rule goes on the outer one of the pair
 	if [ "$line" = bottom ]; then
-		rule='#[overline]'
+		rule='#[overline]' rule_twin=''
 	else
-		rule='#[underscore]#[us=themedarkgrey]'
+		rule="#{?$narrow,,#[underscore]#[us=themedarkgrey]}" rule_twin='#[underscore]#[us=themedarkgrey]'
 	fi
 
 	# start from the defaults, so a reload never stacks on its own output
 	tmux set -gu status-format
 	windows=$(tmux show -gv 'status-format[0]')
+	window_label='#{T:window-status-format}'
+	current_label='#{T:window-status-current-format}'
+	# the windows twin: every label and status-left blanked, status-right dropped
+	windows_twin=${windows//"$window_label"/"#{R: ,#{w:$window_label}}"}
+	windows_twin=${windows_twin//"$current_label"/"#{R: ,#{w:$current_label}}"}
+	left='#{T;=/#{status-left-length}:status-left}'
+	windows_twin=${windows_twin/"$left"/"#{R: ,#{w:$left}}"}
+	windows_twin=${windows_twin/'#{T;=/#{status-right-length}:status-right}'/}
+	windows_twin=${windows_twin/'#[list=left-marker]<#[list=right-marker]>'/'#[list=left-marker] #[list=right-marker] '}
 	tmux set -g status 2
-	tmux set -g @agents-session-bar-text "#[fill=$band]#[bg=$band]$rule#[align=left]$badge$list#{S:#{?$show,$item,},#{?$show,$current,}}"
+	tmux set -g @agents-session-bar-text "#[fill=$band]#[bg=$band]$rule#[align=left]$jump_button$badge$list#{S:#{?$show,$item,},#{?$show,$current,}}"
 	# fill paints no attributes, so spaces carry the rule out to the client
 	# width. w: counts the two list markers, hence the +2.
 	pad="#[nolist]#[fg=themedarkgrey]#{R: ,#{e|-:#{e|+:#{client_width},2},#{w;E:@agents-session-bar-text}}}"
 	sessions="#{E:@agents-session-bar-text}$pad"
-	# which line holds the sessions: top (above the windows) or bottom
-	if [ "$line" = bottom ]; then
-		tmux set -g 'status-format[0]' "$windows"
-		tmux set -g 'status-format[1]' "$sessions"
-	else
-		tmux set -g 'status-format[0]' "$sessions"
-		tmux set -g 'status-format[1]' "$windows"
-	fi
+	tmux set -g @agents-session-bar-twin "#[fill=$band]#[bg=$band]$rule_twin#[align=left]$jump_twin$badge_twin$list_twin#{S:#{?$show,$item_twin,},#{?$show,$current_twin,}}"
+	sessions_twin="#{E:@agents-session-bar-twin}${pad//session-bar-text/session-bar-twin}"
+	# Lines go through options, so #{?} picks one without splitting the
+	# formats on their commas. Wide: the first two lines show, as before.
+	# Narrow (status 4): each line, then its twin.
+	tmux set -g @agents-bar-windows "$windows"
+	tmux set -g @agents-bar-windows-twin "$windows_twin"
+	tmux set -g @agents-bar-sessions "$sessions"
+	tmux set -g @agents-bar-sessions-twin "$sessions_twin"
+	if [ "$line" = bottom ]; then first=windows second=sessions; else first=sessions second=windows; fi
+	tmux set -g 'status-format[0]' "#{E:@agents-bar-$first}"
+	tmux set -g 'status-format[1]' "#{?$narrow,#{E:@agents-bar-$first-twin},#{E:@agents-bar-$second}}"
+	tmux set -g 'status-format[2]' "#{E:@agents-bar-$second}"
+	tmux set -g 'status-format[3]' "#{E:@agents-bar-$second-twin}"
+	# a reload: drop stale per-session counts, then size each client's session
+	tmux list-sessions -F '#{session_id}' | while read -r id; do tmux set -u -t "$id" status; done
+	tmux list-clients -F '#{session_id} #{client_width}' | while read -r id w; do
+		tmux set -t "$id" status "$([ "$w" -lt 100 ] && echo 4 || echo 2)"
+	done
 else
 	tmux set-hook -gu 'client-session-changed[74]'
 	tmux set-hook -gu 'client-attached[74]'
 	tmux set-hook -gu 'session-window-changed[75]'
 	tmux set-hook -gu 'client-session-changed[75]'
+	for h in client-resized client-attached client-session-changed client-active; do
+		tmux set-hook -gu "$h[76]"
+	done
 fi
 
 # a trailing test that happens to be false must not look like a failed plugin
