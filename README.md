@@ -256,6 +256,7 @@ Set these before the plugin line.
 | `@agents-groups-file` | `~/.local/state/tmux-agents/groups` | Where session group labels are stored. Honours `$XDG_STATE_HOME`. |
 | `@agents-all-tab` | `on` | Show the "all" tab. `off` hides it, and a picker opened from an unlabelled session starts on "other". |
 | `@agents-session-bar` | `off` | `on` turns the status line into two: sessions on top, behind a badge naming the current session's group, then windows below. Only sessions in that group show (all of them when the current session has none), minus `@agents-ignore-sessions`. Click a session to switch. A rule separates the two lines (an overline on the bar when it is the lower line, an underline when it is the upper). Sets `status 2` and `status-format[0]`/`[1]`, and mirrors groups into a per-session `@agents-group` option. |
+| `@agents-group-icons` | `work=▣` | Space separated `group=icon` pairs. The session bar badge shows the icon instead of the group name. |
 | `@agents-session-bar-line` | `top` | `bottom` puts the session bar below the windows line. |
 | `@agents-session-bar-bg` | `colour235` | Background of the session bar line. |
 | `@agents-status-branch` | `on` | `off` leaves the git branch out of the status segment, keeping only the waiting count. |
@@ -281,6 +282,12 @@ Set these before the plugin line.
 With the session bar on, an agent that starts waiting while you are elsewhere
 puts a yellow `●` on its session in the bar, and on its window when
 `window-status-format` shows `#{@agents-unseen}`. Visiting the window clears it.
+
+On a client under 100 columns (a phone), each status line gets a blank twin
+below it with the same click ranges, so every label is two rows tall to tap.
+tmux counts status lines per session, so a session follows the width of the
+client that last used it. The session bar also starts with a `⌕` button that
+opens the picker (needs `set -g mouse on` and the jump key on).
 
 Parked panes show in the bar too. Each resources refresh (every 30 s from the
 watcher, and right after a `^P`) sets `@agents-window-parked` on every window
