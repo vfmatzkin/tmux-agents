@@ -361,7 +361,7 @@ Set these before the plugin line.
 | `@agents-watch-settle` | `3` | Scans a pane must stay idle before it counts. |
 | `@agents-move-step` | `4` | Columns the popup moves per shift-arrow. Vertical steps are half this, since cells are about twice as tall as wide. |
 | `@agents-status` | `off` | Prepend a git and agent-count segment to `status-right`. |
-| `@agents-command-pattern` | `^[0-9]+(\.[0-9]+)+$` | Which panes count as agents, matched against `pane_current_command`. |
+| `@agents-command-pattern` | `^([0-9]+(\.[0-9]+)+\|claude)$` | Which panes count as agents, matched against `pane_current_command`. |
 | `@agents-idle-glyph` | `✳` | Title prefix meaning "waiting on you". |
 | `@agents-copy-command` | auto | Clipboard command. Falls back to `pbcopy`, `wl-copy` or `xclip`. |
 
@@ -388,9 +388,9 @@ set -g @plugin 'vfmatzkin/tmux-agents'
 
 ## How it decides a pane is an agent
 
-Claude Code execs a version-named binary, so `pane_current_command` on one of
-its panes is a bare version like `2.1.233`. That is the default detection rule,
-and it is more reliable than matching on a process name. State then comes from
+Up to 2.1.355 Claude Code execs a version-named binary, so `pane_current_command`
+on one of its panes is a bare version like `2.1.233`. From 2.1.356 it reports
+`claude`. The default detection rule matches both. State then comes from
 the terminal title, which starts with `✳` while the agent waits on you and with
 an animated glyph while it works.
 

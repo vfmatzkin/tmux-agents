@@ -3,8 +3,9 @@
 # Everything else in this plugin reads this.
 #
 # Detection: an agent pane is one whose pane_current_command matches
-# @agents-command-pattern. Claude Code execs a version-named binary, so the
-# default matches a bare version like 2.1.233. State comes from the terminal
+# @agents-command-pattern. Claude Code up to 2.1.355 execs a version-named
+# binary and reports a bare version like 2.1.233; from 2.1.356 it reports
+# `claude`. The default matches both. State comes from the terminal
 # title: it starts with @agents-idle-glyph while the agent waits on you, and
 # with something else (an animated spinner) while it works.
 #
@@ -32,7 +33,7 @@ set -uo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
 . "$DIR/helpers.sh"
 
-pattern=$(opt @agents-command-pattern '^[0-9]+(\.[0-9]+)+$')
+pattern=$(opt @agents-command-pattern '^([0-9]+(\.[0-9]+)+|claude)$')
 glyph=$(opt @agents-idle-glyph '✳')
 
 dir=${TMPDIR:-/tmp}
