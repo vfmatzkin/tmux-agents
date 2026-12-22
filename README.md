@@ -282,10 +282,23 @@ Each refresh sets `@agents-window-parked` on every window and
 | `some` | It has both. |
 | unset | No parked panes. |
 
-The session bar paints the name of an `all` session lavender. A `some` session
-gets no mark there, and neither does the session you are in. The windows line
-is yours, so add it there if you want it. This one paints an `all` window
-lavender and only the index of a `some` one:
+The session bar moves `all` sessions out of the list and into a group at its
+end, folded behind a button that counts them:
+
+```
+ ⌕ │ ▣ │ api │ web │ docs │ ○ 2 ▸ │
+ ⌕ │ ▣ │ api │ web │ docs │ infra │ blog │ ○ 2 ◂ │
+```
+
+Click the button to unfold them (in lavender) and again to fold. Clicking a
+session switches to it. The one you are in always stays in the main list, not
+counted or painted. A `some` session gets no mark. Under 100 columns the
+unfolded group replaces the live sessions, since both do not fit. Open or
+folded is one state for every client (`@agents-parked-open`). It needs
+`set -g mouse on`.
+
+The windows line is yours, so add the marks there if you want them. This one
+paints an `all` window lavender and only the index of a `some` one:
 
 ```tmux
 set -g window-status-format ' #{?#{@agents-window-parked},#[fg=colour183],}#I:#[default]#{?#{==:#{@agents-window-parked},all},#[fg=colour183]#W#[default],#W} '
