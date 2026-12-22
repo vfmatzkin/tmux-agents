@@ -202,10 +202,13 @@ coloured.
 
 An agent I am done with for now still holds memory. Parking it exits the
 agent but keeps the conversation one keypress away: the pane goes back to its
-shell with the resume command already typed. The picker does not park
-anything itself. It calls commands you configure, so it works with whatever
-does the parking (mine is a `park` script that sends `/exit`, types
-`cd <cwd> && claude --resume <id>` and records the pane for tmux-resurrect):
+shell with the resume command already typed.
+
+The picker does not park anything itself. It calls commands you configure, so
+it works with whatever does the parking. Mine is a `park` script (not in this
+repo) that sends `/exit`, waits for the shell, types
+`cd <cwd> && claude --resume <id>` without Enter and records the pane for
+tmux-resurrect:
 
 ```tmux
 set -g @agents-parked-command 'cut -f1 ~/.local/share/tmux/resurrect/claude-sessions.tsv'
@@ -213,20 +216,90 @@ set -g @agents-park-command 'park "$AGENTS_TARGET"'
 set -g @agents-resume-command 'park resume "$AGENTS_TARGET"'
 ```
 
-`^P` on an agent pane, or on a folded window (its active pane), arms the park
-and a second `^P` runs it. On a parked pane, one `^P` resumes it. Both run in
-the background and tmux reports the result, since a park waits for the agent
-to exit. A pane counts as parked when no agent runs in it and either the
-parked command lists it or its screen shows a `--resume <id>` (a park or a
-resurrect restore types one, and Claude prints one when it exits). It shows
-`○`. Both are read in the background with the resources, so they can lag a few
-seconds behind.
+### Parking and resuming with `^P`
 
-Parked rows are lavender. A session whose agents are all parked (none waiting
-or working) sorts below the live ones, keeping its place among the other
-parked sessions. A live session with parked panes shows their count on its
-header (`2○`), and a folded window that mixes both shows `✱○` or `◐○`.
-Typing `parked` in the picker finds all of them.
+| Cursor on | `^P` does |
+| --- | --- |
+| An agent pane | Arms the park. A second `^P` runs `@agents-park-command`. |
+| A parked pane | Runs `@agents-resume-command` right away. |
+| A folded window | Same, on its active pane. |
+| A session | Nothing. Pick a window or a pane. |
+
+Both commands run in the background, since a park waits for the agent to exit.
+tmux shows the last line they print, or the failure.
+
+The picker lets you park an agent that is still working. Refusing is up to the
+park command. My script refuses when the agent is working, was active in the
+last 10 minutes or has background processes, unless it gets `--force`. I have
+`--force` in my own `@agents-park-command`, because the second `^P` is already
+a confirmation. With it, `^P` twice on a working agent cuts its turn.
+
+My script's resume only presses Enter in the pane. If Claude exited by itself,
+its `--resume` line is printed on screen but not typed at the prompt, so Enter
+does nothing. Copy the command and run it. If you typed something else at that
+prompt, Enter runs that.
+
+### What counts as parked
+
+A pane is parked when no agent runs in it and one of these is true:
+
+- `@agents-parked-command` lists it.
+- It is at a shell (zsh, bash, sh or fish) and its visible screen shows
+  `--resume <id>`. A park or a resurrect restore types that line, and Claude
+  prints one when it exits.
+
+The screen check is there because a list can lose panes that are still parked.
+It runs even with `@agents-parked-command` empty. Both checks have blind spots:
+
+- After a `clear`, or once the line scrolls off, only the list keeps the pane
+  parked.
+- Any shell showing a `--resume <id>` counts, even if it comes from a log or a
+  grep.
+- The list is trusted as is. The one above also holds panes with a live agent
+  (ignored while the agent runs), so a pane whose agent is gone still shows as
+  parked while its row is there.
+
+The state is read in the background with the resources: every 30 s from the
+watcher, when the picker opens if the last read is older than 15 s, and right
+after a `^P`. A park run from a shell takes that long to show.
+
+### In the picker
+
+Parked rows are lavender with a `○`. A session sorts below the live ones when
+it has parked panes and no agent waiting or working (plain shells do not
+matter), keeping its place among the other parked sessions. A session with
+several windows shows its parked count on the header (`2○`). A folded window
+that mixes both shows `✱○` or `◐○`. Typing `parked` finds all of them.
+
+### In the status bar
+
+Each refresh sets `@agents-window-parked` on every window and
+`@agents-session-parked` on every session:
+
+| Value | Meaning |
+| --- | --- |
+| `all` | It has parked panes and no live agent. |
+| `some` | It has both. |
+| unset | No parked panes. |
+
+The session bar paints the name of an `all` session lavender. A `some` session
+gets no mark there, and neither does the session you are in. The windows line
+is yours, so add it there if you want it. This one paints an `all` window
+lavender and only the index of a `some` one:
+
+```tmux
+set -g window-status-format ' #{?#{@agents-window-parked},#[fg=colour183],}#I:#[default]#{?#{==:#{@agents-window-parked},all},#[fg=colour183]#W#[default],#W} '
+```
+
+The current window uses `window-status-current-format`, so it stays unmarked
+unless you change that one too.
+
+### Things that do not know about parking
+
+- `tm` reports a parked pane as `shell`. `tm send` and `tm run` type after the
+  staged resume command and press Enter, so do not use them there.
+- The reaper only looks at directories. It offers a parked session when all of
+  its directories are gone.
 
 ## Install
 
@@ -265,8 +338,8 @@ Set these before the plugin line.
 | `@agents-resources-command` | empty | Shell command whose output is the picker's resources line. Empty hides the line. |
 | `@agents-stacks` | `off` | Mark sessions with a running docker compose stack and enable `^D`. |
 | `@agents-stack-down-command` | `docker compose -p "$AGENTS_STACK_PROJECT" down` | What `^D` runs, in the stack's directory, with `AGENTS_STACK_PROJECT` and `AGENTS_STACK_DIR` set. |
-| `@agents-parked-command` | empty | Prints the `session:window.pane` targets of parked panes, one per line. |
-| `@agents-park-command` | empty | What `^P` runs on an agent pane, with `AGENTS_TARGET` set. Empty disables `^P`. |
+| `@agents-parked-command` | empty | Prints the `session:window.pane` targets of parked panes, one per line. Empty leaves only the [screen check](#what-counts-as-parked). |
+| `@agents-park-command` | empty | What `^P` runs on an agent pane, with `AGENTS_TARGET` set. Empty disables `^P`, resuming included. |
 | `@agents-resume-command` | empty | What `^P` runs on a parked pane, with `AGENTS_TARGET` set. |
 | `@agents-notify` | `on` | Run the watcher that tells you when an agent goes idle. |
 | `@agents-notify-command` | empty | Shell command that receives the message on stdin. Use it to reach your phone. |
@@ -289,17 +362,7 @@ tmux counts status lines per session, so a session follows the width of the
 client that last used it. The session bar also starts with a `⌕` button that
 opens the picker (needs `set -g mouse on` and the jump key on).
 
-Parked panes show in the bar too. Each resources refresh (every 30 s from the
-watcher, and right after a `^P`) sets `@agents-window-parked` on every window
-and `@agents-session-parked` on every session: `all` when it has parked panes
-and no live agent, `some` when it has both, unset otherwise. The session bar
-paints an `all` session's name lavender. The windows line is yours, so add it
-there if you want it. This one paints an `all` window lavender and only the
-index of a `some` one:
-
-```tmux
-set -g window-status-format ' #{?#{@agents-window-parked},#[fg=colour183],}#I:#[default]#{?#{==:#{@agents-window-parked},all},#[fg=colour183]#W#[default],#W} '
-```
+Parked panes show in the bar too, see [Parking agents](#in-the-status-bar).
 
 Example:
 

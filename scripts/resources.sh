@@ -28,14 +28,16 @@
 #                                AGENTS_STACK_PROJECT and AGENTS_STACK_DIR set
 #                                (default: docker compose -p "$AGENTS_STACK_PROJECT" down)
 #   @agents-parked-command       prints the targets (session:window.pane) of
-#                                parked panes, one per line. Empty disables ^P.
-#   @agents-park-command         what ^P runs on an agent pane
+#                                parked panes, one per line. Empty leaves only
+#                                the screen check in refresh.
+#   @agents-park-command         what ^P runs on an agent pane. Empty disables
+#                                ^P, resuming included.
 #   @agents-resume-command       what ^P runs on a parked pane
 #
 # Cache lines, tab separated:
 #   T  epoch of the refresh
 #   R  resources line
-#   P  target of a parked pane (still counts only while the pane is a shell)
+#   P  target of a parked pane (counts only while no agent runs in it)
 #   S  project  working dir  containers
 set -uo pipefail
 
@@ -94,8 +96,8 @@ refresh() {
 		fi
 		# A shell with `--resume <session id>` on its visible screen is parked
 		# too, listed or not: a staged resume command (park, a resurrect
-		# restore) or the one Claude prints when it exits. Lists keyed by
-		# address lose rows when panes move. -J joins wrapped lines.
+		# restore) or the one Claude prints when it exits. The list can lose
+		# rows of panes that are still parked. -J joins wrapped lines.
 		tmux list-panes -a -F '#{session_name}:#{window_index}.#{pane_index}	#{pane_current_command}' 2>/dev/null \
 			| while IFS=$'\t' read -r t c; do
 				case $c in zsh | -zsh | bash | -bash | sh | fish) ;; *) continue ;; esac

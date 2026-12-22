@@ -43,7 +43,9 @@ exits 5. Never assume the active window: tmux falls back to it silently, `tm` do
 - `idle`: agent drawn at its prompt, nothing running. `idle+text` in `tm ls`: text sits in the
   composer unsent. Send Enter with `tm send <target> ""` is NOT supported; re-send the prompt.
 - `busy`: a spinner line (`Verb… (12s · ...)` or `esc to interrupt`) sits above the composer.
-- `shell`: a bare shell (zsh/bash). Use `tm run` here.
+- `shell`: a bare shell (zsh/bash). Use `tm run` here, unless the pane is parked.
+  A parked pane is a shell with a `... --resume <id>` command typed and not submitted (`tm peek`
+  shows it). `tm send` and `tm run` would type after it and press Enter. Leave it alone.
 - `proc`: some other foreground process (vite, pytest, ssh).
 - `dead` / `gone`: pane exited / target does not exist.
 
