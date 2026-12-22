@@ -120,6 +120,24 @@ if [ "$(opt @agents-session-bar off)" = on ]; then
 		jump_button="#[range=control|3]#[fg=themegreen]#[bold] ⌕ #[norange]$base$sep"
 		jump_twin="#[range=control|3]   #[norange]$base$sep"
 	fi
+	# Fully parked sessions leave the list for a group at its end, behind a
+	# button that counts them and folds them out (@agents-parked-open, one
+	# state for every client). The current session always stays in the list.
+	# The button sits after the list, so a narrow client never scrolls it off,
+	# and there an open group replaces the live sessions, which leave no room.
+	live=$show flipped=0 parked='' parked_twin='' button='' button_twin=''
+	if tmux bind-key -n MouseUp1Control4 set -gF @agents-parked-open '#{?#{@agents-parked-open},,1}' 2>/dev/null; then
+		is_parked="#{&&:$show,#{==:#{@agents-session-parked},all}}"
+		live="#{&&:$show,#{!=:#{@agents-session-parked},all}}"
+		count="#{w:#{S:#{?$is_parked,x,},}}"
+		open='#{@agents-parked-open}'
+		flipped="#{&&:$narrow,#{&&:$open,$count}}"
+		parked="#{?$open,#{S:#{?$is_parked,$item,},},}"
+		parked_twin="#{?$open,#{S:#{?$is_parked,$item_twin,},},}"
+		label=" ○ $count #{?$open,◂,▸} "
+		button="#{?$count,#[nolist]#[range=control|4]#[fg=colour183]$label#[norange]$base$sep,}"
+		button_twin="#{?$count,#[nolist]#[range=control|4]#{R: ,#{w:$label}}#[norange]$base$sep,}"
+	fi
 	list="#[list=on]#[list=left-marker]<#[list=right-marker]>#[list=on]"
 	list_twin="#[list=on]#[list=left-marker] #[list=right-marker] #[list=on]"
 	# A rule between the two lines, so they do not read as one: an overline
@@ -145,12 +163,12 @@ if [ "$(opt @agents-session-bar off)" = on ]; then
 	windows_twin=${windows_twin/'#{T;=/#{status-right-length}:status-right}'/}
 	windows_twin=${windows_twin/'#[list=left-marker]<#[list=right-marker]>'/'#[list=left-marker] #[list=right-marker] '}
 	tmux set -g status 2
-	tmux set -g @agents-session-bar-text "#[fill=$band]#[bg=$band]$rule#[align=left]$jump_button$badge$list#{S:#{?$show,$item,},#{?$show,$current,}}"
+	tmux set -g @agents-session-bar-text "#[fill=$band]#[bg=$band]$rule#[align=left]$jump_button$badge$list#{?$flipped,,#{S:#{?$live,$item,},#{?$show,$current,}}}$parked$button"
 	# fill paints no attributes, so spaces carry the rule out to the client
 	# width. w: counts the two list markers, hence the +2.
 	pad="#[nolist]#[fg=themedarkgrey]#{R: ,#{e|-:#{e|+:#{client_width},2},#{w;E:@agents-session-bar-text}}}"
 	sessions="#{E:@agents-session-bar-text}$pad"
-	tmux set -g @agents-session-bar-twin "#[fill=$band]#[bg=$band]$rule_twin#[align=left]$jump_twin$badge_twin$list_twin#{S:#{?$show,$item_twin,},#{?$show,$current_twin,}}"
+	tmux set -g @agents-session-bar-twin "#[fill=$band]#[bg=$band]$rule_twin#[align=left]$jump_twin$badge_twin$list_twin#{?$flipped,,#{S:#{?$live,$item_twin,},#{?$show,$current_twin,}}}$parked_twin$button_twin"
 	sessions_twin="#{E:@agents-session-bar-twin}${pad//session-bar-text/session-bar-twin}"
 	# Lines go through options, so #{?} picks one without splitting the
 	# formats on their commas. Wide: the first two lines show, as before.
